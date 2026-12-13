@@ -46,12 +46,12 @@ jobs:
             os: ubuntu-latest
             release-os: linux
             release-arch: amd64
-            runner: blacksmith-8vcpu-ubuntu-2404
+            runner: ubuntu-24.04
           - name: macOS-arm-latest
             os: macOS-latest
             release-os: darwin
             release-arch: aarch64
-            runner: blacksmith-6vcpu-macos-26
+            runner: macos-26
     env:
       RUSTC_WRAPPER: "sccache"
       SCCACHE_GHA_ENABLED: "on"
@@ -169,7 +169,7 @@ jobs:
   build_and_test_windows:
     timeout-minutes: 30
     name: "Tests"
-    runs-on: blacksmith-8vcpu-windows-2025
+    runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
@@ -239,7 +239,6 @@ jobs:
 
       - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2.32.0
         with:
-          # Blacksmith's Windows image ships no pre-installed MSYS2 (C:\msys64).
           release: true
 
       # FIPS dependencies for Windows
