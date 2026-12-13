@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::util::{
-    ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
+    ConnPair, Inbound, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
     server_config, subscribe,
 };
 
@@ -2726,5 +2726,121 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
     assert_ne!(discarded_stats.cwnd, 0);
     assert_ne!(discarded_stats.current_mtu, 0);
 
+    Ok(())
+}
+
+/// The addresses of a second path, and a connection that never gives that path up by time.
+fn second_path_without_idle_timeout() -> TestResult<(ConnPair, FourTuple)> {
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+        ),
+    );
+    for config in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
+        config.default_path_max_idle_timeout(None);
+        config.keep_alive_interval(Some(Duration::from_secs(5)));
+        config.default_path_keep_alive_interval(Some(Duration::from_secs(5)));
+    }
+    let pair = builder.connect();
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: Some(client_addr_two.ip()),
+    };
+    Ok((pair, network_path))
+}
+
+/// Run for `time` of the clock of the test, and hold back what the client receives from `from`.
+fn drive_holding_back(
+    pair: &mut ConnPair,
+    from: core::net::SocketAddr,
+    time: Duration,
+) -> Vec<Inbound> {
+    let mut held = Vec::new();
+    let end = pair.time + time;
+    while pair.time < end {
+        pair.drive_client();
+        pair.drive_server();
+        let inbound: Vec<_> = pair.client.inbound.drain().collect();
+        for (at, datagram) in inbound {
+            if datagram.remote == from {
+                held.push(datagram);
+            } else {
+                pair.client.inbound.push(at, datagram);
+            }
+        }
+        assert!(pair.advance_time(), "both sides are idle");
+    }
+    held
+}
+
+/// The rate behind the limit on unconfirmed challenges: an unanswered path without an idle
+/// timeout re-sends a challenge each 2 s for as long as the connection lives.
+#[test]
+fn unanswered_path_sends_challenges_all_day() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, network_path) = second_path_without_idle_timeout()?;
+    pair.open_path(Client, network_path, PathStatus::Available)?;
+    let before = pair.stats(Client).frame_tx.path_challenge;
+
+    drive_holding_back(&mut pair, network_path.remote, Duration::from_secs(86_400));
+
+    let sent = pair.stats(Client).frame_tx.path_challenge - before;
+    std::println!("path challenges in one day: {sent}");
+    assert!(sent > 40_000, "sent {sent}");
+    Ok(())
+}
+
+/// More checks than the limit get no answer in time. A late answer to a forgotten one is
+/// ignored, and an answer to a newer one still validates the path.
+#[test]
+fn late_path_responses_past_the_challenge_limit() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, network_path) = second_path_without_idle_timeout()?;
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    let mut held = drive_holding_back(&mut pair, network_path.remote, Duration::from_secs(200));
+    assert!(pair.stats(Client).frame_tx.path_challenge > 32 + 8);
+    while pair.poll(Client).is_some() {}
+
+    // The oldest answers first, until one PATH_RESPONSE has arrived.
+    let responses = pair.stats(Client).frame_rx.path_response;
+    let mut oldest = held.drain(..8);
+    while pair.stats(Client).frame_rx.path_response == responses {
+        let datagram = oldest.next().expect("an early datagram carries a response");
+        let now = pair.time;
+        pair.client.inbound.push(now, datagram);
+        pair.drive_client();
+    }
+    drop(oldest);
+    while let Some(event) = pair.poll(Client) {
+        assert!(
+            !matches!(
+                event,
+                Event::Path(PathEvent::Established { .. }) | Event::ConnectionLost { .. }
+            ),
+            "a forgotten challenge changed the connection: {event:?}"
+        );
+    }
+
+    // Then the newest ones.
+    let now = pair.time;
+    for datagram in held.split_off(held.len().saturating_sub(4)) {
+        pair.client.inbound.push(now, datagram);
+    }
+    pair.drive_client();
+    let mut established = false;
+    while let Some(event) = pair.poll(Client) {
+        assert!(!matches!(event, Event::ConnectionLost { .. }), "{event:?}");
+        established |= matches!(
+            event,
+            Event::Path(PathEvent::Established { id }) if id == path_id
+        );
+    }
+    assert!(established, "a newer response did not validate the path");
     Ok(())
 }
