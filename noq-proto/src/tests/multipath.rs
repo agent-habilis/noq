@@ -2864,7 +2864,7 @@ fn close_timer_skips_a_backup_path() -> TestResult {
 }
 
 /// Counts the WARN and ERROR events of the thread that installs it.
-struct CountsWarnings(Arc<std::sync::atomic::AtomicUsize>);
+struct CountsWarnings(Arc<core::sync::atomic::AtomicUsize>);
 
 impl tracing::Subscriber for CountsWarnings {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -2877,7 +2877,7 @@ impl tracing::Subscriber for CountsWarnings {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
         if *event.metadata().level() <= tracing::Level::WARN {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
     fn enter(&self, _: &tracing::span::Id) {}
@@ -2889,10 +2889,9 @@ impl tracing::Subscriber for CountsWarnings {
 /// which stays, and the connection idle timeout governs it from there.
 #[test]
 fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
-    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let warnings = Arc::new(core::sync::atomic::AtomicUsize::new(0));
     let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
-    let mut builder = ConnPair::builder()
-        .enable_multipath();
+    let mut builder = ConnPair::builder().enable_multipath();
     builder
         .server_transport_cfg
         .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
@@ -2947,7 +2946,7 @@ fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
     );
     assert!(!pair.is_closed(Client), "the connection stays open");
     assert_eq!(
-        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        warnings.load(core::sync::atomic::Ordering::Relaxed),
         0,
         "the idle timer of the last open path logged a warning"
     );
