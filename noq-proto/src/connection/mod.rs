@@ -2561,15 +2561,10 @@ impl Connection {
                 Timer::PerPath(path_id, timer) => {
                     match timer {
                         PathTimer::PathIdle => {
-                            match self.close_path_inner(now, path_id, PathAbandonReason::TimedOut) {
-                                Ok(()) => {}
-                                // The last open path stays: the connection idle timeout
-                                // governs it. The timer is still armed when the other path
-                                // goes, so this is no fault.
-                                Err(ClosePathError::LastOpenPath) => {
-                                    debug!("idle timer fired on the last open path");
-                                }
-                                Err(err) => warn!(?err, "failed closing path"),
+                            if let Err(err) =
+                                self.close_path_inner(now, path_id, PathAbandonReason::TimedOut)
+                            {
+                                warn!(?err, "failed closing path");
                             }
                         }
 
@@ -3782,37 +3777,9 @@ impl Connection {
     ///
     /// See [`Connection::pto`]
     fn max_pto_for_space(&self, space: SpaceKind) -> Duration {
-        self.max_pto_over_paths(space, self.paths.keys().copied())
-    }
-
-    /// Like [`Self::max_pto_for_space`], over the paths that are not abandoned and not backup.
-    ///
-    /// A backup path carries no data, so its RTT estimate is sampled rarely and is noise. When
-    /// every open path is a backup path, all open paths count.
-    fn max_pto_for_space_over_open_paths(&self, space: SpaceKind) -> Duration {
-        let open = || {
-            self.paths
-                .keys()
-                .copied()
-                .filter(|path_id| !self.abandoned_paths.contains(path_id))
-        };
-        let mut carrying = open()
-            .filter(|path_id| self.path_data(*path_id).local_status() != PathStatus::Backup)
-            .peekable();
-        if carrying.peek().is_some() {
-            self.max_pto_over_paths(space, carrying)
-        } else {
-            self.max_pto_over_paths(space, open())
-        }
-    }
-
-    fn max_pto_over_paths(
-        &self,
-        space: SpaceKind,
-        paths: impl Iterator<Item = PathId>,
-    ) -> Duration {
-        paths
-            .map(|path_id| self.pto(space, path_id))
+        self.paths
+            .keys()
+            .map(|path_id| self.pto(space, *path_id))
             .max()
             .unwrap_or_else(|| {
                 // No paths remain (e.g. last path was abandoned and the NoAvailablePath grace timer
@@ -6741,10 +6708,8 @@ impl Connection {
 
     fn set_close_timer(&mut self, now: Instant) {
         // QUIC-MULTIPATH § 2.6 Connection Closure: draining for 3*PTO using the max PTO of
-        // all paths. An abandoned path is skipped: it cannot carry CONNECTION_CLOSE, and
-        // its RTT is stale. So is a backup path while another path is open: it carries no data,
-        // and its RTT estimate is noise.
-        let pto_max = self.max_pto_for_space_over_open_paths(self.highest_space);
+        // all paths.
+        let pto_max = self.max_pto_for_space(self.highest_space);
         self.timers.set(
             Timer::Conn(ConnTimer::Close),
             now + cmp::min(3 * pto_max, MAX_THREE_PTO),

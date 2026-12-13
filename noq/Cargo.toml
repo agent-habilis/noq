@@ -76,9 +76,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { version = "0.1.15", features = ["sync"] }
 tracing =  { workspace = true }
-# Not by path: a consumer that takes noq from git then shares one noq-udp with netwatch. The
-# [patch] table of the workspace selects the in-tree copy for builds of this repository.
-udp = { package = "noq-udp", version = "1.7.0", default-features = false, features = ["tracing"] }
+udp = { package = "noq-udp", path = "../noq-udp", version = "1.7.0", default-features = false, features = ["tracing"] }
 
 # Fix minimal dependencies for indirect deps. cfg(false) avoid being
 # flagged by cargo::unused_dependencies but does get used for version

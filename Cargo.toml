@@ -74,10 +74,6 @@ http = "1.1.0"
 lazy_static = "1.5.0"
 sharded-slab = "0.1.7"
 
-# A consumer does not see this table, so it gets noq-udp from crates.io.
-[patch.crates-io]
-noq-udp = { path = "noq-udp" }
-
 [profile.bench]
 debug = true
 
