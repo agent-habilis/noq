@@ -2733,12 +2733,13 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
 fn second_path_without_idle_timeout() -> TestResult<(ConnPair, FourTuple)> {
     let client_addr_two = "[::1:2]:1".parse()?;
     let server_addr_two = "[::2:2]:1".parse()?;
-    let mut builder = ConnPair::builder().enable_multipath().with_routes(
-        ManyToManyRouting::from_routes(
-            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
-            [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
-        ),
-    );
+    let mut builder =
+        ConnPair::builder()
+            .enable_multipath()
+            .with_routes(ManyToManyRouting::from_routes(
+                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+            ));
     for config in [
         &mut builder.server_transport_cfg,
         &mut builder.client_transport_cfg,

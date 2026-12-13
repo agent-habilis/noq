@@ -1321,6 +1321,9 @@ mod tests {
             let sent = now + Duration::from_secs(2 * token);
             path.record_path_challenge_sent(sent, token, path.network_path);
         }
-        assert_eq!(path.unconfirmed_challenges.len(), MAX_UNCONFIRMED_CHALLENGES);
+        assert_eq!(
+            path.unconfirmed_challenges.len(),
+            MAX_UNCONFIRMED_CHALLENGES
+        );
     }
 }
