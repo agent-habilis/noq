@@ -125,6 +125,16 @@ impl Endpoint {
                     if allow_more_cids {
                         return Some(self.send_new_identifiers(path_id, now, ch, 1));
                     }
+                    // An open path that gets no replacement still has other connection
+                    // ids. So an empty set means an abandoned path, whose id is never
+                    // used again: its entry can go.
+                    let local_cids = &mut self.connections[ch].local_cids;
+                    if local_cids
+                        .get(&path_id)
+                        .is_some_and(|pcid| pcid.cids.is_empty())
+                    {
+                        local_cids.remove(&path_id);
+                    }
                 }
             }
             Draining => {
@@ -1601,6 +1611,14 @@ impl ResetTokenTable {
     fn get(&self, remote: SocketAddr, token: &[u8]) -> Option<&ConnectionHandle> {
         let token = ResetToken::from(<[u8; RESET_TOKEN_SIZE]>::try_from(token).ok()?);
         self.0.get(&remote)?.get(&token)
+    }
+}
+
+#[cfg(test)]
+impl Endpoint {
+    /// The number of paths for which this endpoint holds local connection ids.
+    pub(crate) fn local_cid_paths(&self, ch: ConnectionHandle) -> usize {
+        self.connections[ch].local_cids.len()
     }
 }
 
