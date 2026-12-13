@@ -691,6 +691,52 @@ impl Connection {
         Ok(())
     }
 
+    /// Handles a PATH_ABANDON for a path of which no packet arrived.
+    ///
+    /// The peer used up the path id and waits for our PATH_ABANDON
+    /// (draft-ietf-quic-multipath-21 section 3.4). The application never heard of this
+    /// path, so it gets no event.
+    fn abandon_unseen_path(&mut self, now: Instant, path_id: PathId, error_code: VarInt) {
+        trace!(%path_id, "peer abandoned a path we never saw");
+        self.abandoned_paths.insert(path_id);
+
+        self.spaces[SpaceId::Data]
+            .pending
+            .path_abandon
+            .insert(path_id, error_code.into());
+        self.drop_queued_path_frames(path_id);
+        self.endpoint_events
+            .push_back(EndpointEventInner::RetireResetToken(path_id));
+
+        // Like a discarded path, this one keeps its connection ids for 3 PTO, so that a
+        // late packet does not trigger a stateless reset. The new path id waits for that
+        // too: a peer can name ids much faster than it can open paths, and this way it
+        // never holds more than the concurrent path limit allows.
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::PathDrained),
+            now + 3 * self.max_pto_for_space(SpaceKind::Data),
+            self.qlog.with_time(now),
+        );
+    }
+
+    /// Drops the queued and the unacknowledged frames that serve an abandoned path, so
+    /// that they are not sent (again).
+    fn drop_queued_path_frames(&mut self, path_id: PathId) {
+        let pending = &mut self.spaces[SpaceId::Data].pending;
+        pending.new_cids.retain(|cid| cid.path_id != path_id);
+        pending.path_status.retain(|&id| id != path_id);
+
+        // All paths: a frame for `path_id` can have been sent on any of them.
+        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
+            for sent_packet in space.sent_packets.values_mut() {
+                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+                    retransmits.path_status.retain(|&id| id != path_id);
+                }
+            }
+        }
+    }
+
     /// Unconditionally abandon a path.
     ///
     /// Only to be called once sure this path should be abandoned, all checks
@@ -704,20 +750,7 @@ impl Connection {
             .path_abandon
             .insert(path_id, reason.error_code());
 
-        // Remove pending NEW CIDs for this path
-        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
-        pending_space.path_status.retain(|&id| id != path_id);
-
-        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other
-        // paths)
-        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
-            for sent_packet in space.sent_packets.values_mut() {
-                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
-                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
-                    retransmits.path_status.retain(|&id| id != path_id);
-                }
-            }
-        }
+        self.drop_queued_path_frames(path_id);
 
         // We can't send anything on abandoned paths, so we set
         // tail-loss probes to zero.
@@ -2631,7 +2664,18 @@ impl Connection {
                                     );
                                 }
                             }
-                            self.discard_path(path_id, now);
+                            if self.paths.contains_key(&path_id) {
+                                self.discard_path(path_id, now);
+                            } else {
+                                // A path we never saw: its id can be replaced now,
+                                // unless the application set the limit in the meantime.
+                                if self.path_ids_in_use() < self.max_concurrent_paths.get() {
+                                    self.set_max_path_id(
+                                        now,
+                                        self.local_max_path_id.saturating_add(1u8),
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -2868,17 +2912,20 @@ impl Connection {
         }
         self.max_concurrent_paths = count;
 
-        let in_use_count = self
-            .local_max_path_id
-            .next()
-            .saturating_sub(self.abandoned_paths.len())
-            .as_u32();
-        let extra_needed = count.get().saturating_sub(in_use_count);
+        let extra_needed = count.get().saturating_sub(self.path_ids_in_use());
         let new_max_path_id = self.local_max_path_id.saturating_add(extra_needed);
 
         self.set_max_path_id(now, new_max_path_id);
 
         Ok(())
+    }
+
+    /// The path ids that the peer can use or uses now.
+    fn path_ids_in_use(&self) -> u32 {
+        self.local_max_path_id
+            .next()
+            .saturating_sub(self.abandoned_paths.len())
+            .as_u32()
     }
 
     /// If needed, issues a new MAX_PATH_ID frame and new CIDs for any newly allowed paths
@@ -5403,7 +5450,13 @@ impl Connection {
                             trace!("peer abandoned path");
                         }
                         Err(ClosePathError::ClosedPath) => {
-                            trace!("peer abandoned already closed path");
+                            if !self.abandoned_paths.contains(&path_id)
+                                && path_id <= self.local_max_path_id
+                            {
+                                self.abandon_unseen_path(now, path_id, error_code.into());
+                            } else {
+                                trace!("peer abandoned already closed path");
+                            }
                         }
                         Err(ClosePathError::MultipathNotNegotiated) => {
                             return Err(TransportError::PROTOCOL_VIOLATION(
@@ -6780,6 +6833,7 @@ impl Connection {
             // multipath is enabled, register the local and remote maximums
             self.local_max_path_id = local_max_path_id;
             self.remote_max_path_id = remote_max_path_id;
+            self.max_concurrent_paths = NonZeroU32::MIN.saturating_add(local_max_path_id.as_u32());
             let initial_max_path_id = local_max_path_id.min(remote_max_path_id);
             debug!(%initial_max_path_id, "multipath negotiated");
             multipath_enabled = true;
@@ -7830,6 +7884,42 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
         (Some(VarInt(0)) | None, Some(y)) => Some(Duration::from_millis(y.0)),
         (Some(x), Some(VarInt(0)) | None) => Some(Duration::from_millis(x.0)),
         (Some(x), Some(y)) => Some(Duration::from_millis(cmp::min(x, y).0)),
+    }
+}
+
+#[cfg(test)]
+impl Connection {
+    /// Queues PATH_ABANDON for any id.
+    pub(crate) fn test_send_path_abandon(&mut self, ids: impl IntoIterator<Item = u32>) {
+        for id in ids {
+            self.spaces[SpaceId::Data]
+                .pending
+                .path_abandon
+                .insert(PathId::from(id), TransportErrorCode::NO_ERROR);
+        }
+    }
+
+    pub(crate) fn test_has_remote_cids(&self, path_id: PathId) -> bool {
+        self.remote_cids.contains_key(&path_id)
+    }
+
+    /// (MAX_PATH_ID of this side, number of abandoned ids, ranges that hold them)
+    pub(crate) fn test_path_ids(&self) -> (u32, u32, usize) {
+        let ids = (0..=self.local_max_path_id.as_u32())
+            .filter(|id| self.abandoned_paths.contains(&PathId::from(*id)));
+        let mut ranges = 0;
+        let mut last = None;
+        for id in ids {
+            if last != id.checked_sub(1) || last.is_none() {
+                ranges += 1;
+            }
+            last = Some(id);
+        }
+        (
+            self.local_max_path_id.as_u32(),
+            self.abandoned_paths.len(),
+            ranges,
+        )
     }
 }
 

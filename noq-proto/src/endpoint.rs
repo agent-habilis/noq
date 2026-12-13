@@ -1623,6 +1623,13 @@ impl Endpoint {
 }
 
 #[cfg(test)]
+impl Endpoint {
+    pub(crate) fn has_reset_token(&self, ch: ConnectionHandle, path_id: PathId) -> bool {
+        self.connections[ch].reset_token.contains_key(&path_id)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
