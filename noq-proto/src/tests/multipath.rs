@@ -2738,7 +2738,6 @@ fn close_timer_skips_an_abandoned_path() -> TestResult {
     let slow = Duration::from_millis(500);
     let mut pair = ConnPair::builder()
         .enable_multipath()
-        .disable_mtud_discovery()
         .with_latency(fast)
         .connect();
 
@@ -2807,7 +2806,6 @@ fn close_timer_skips_a_backup_path() -> TestResult {
     let slow = Duration::from_millis(500);
     let mut pair = ConnPair::builder()
         .enable_multipath()
-        .disable_mtud_discovery()
         .with_latency(fast)
         .connect();
 
@@ -2894,8 +2892,7 @@ fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
     let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
     let mut builder = ConnPair::builder()
-        .enable_multipath()
-        .disable_mtud_discovery();
+        .enable_multipath();
     builder
         .server_transport_cfg
         .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
