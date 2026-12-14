@@ -942,11 +942,16 @@ impl Connection {
     ///
     /// The extension is at most [`MAX_THREE_PTO`].
     ///
-    /// The timer only applies for non-closed, multiplath-negotiated connections.
+    /// The timer only applies to a path that is not abandoned, in a non-closed,
+    /// multipath-negotiated connection: a late packet on an abandoned path must not arm it
+    /// again.
     fn rearm_path_max_idle_timer(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
         let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
 
-        if self.state.is_closed() || !self.is_multipath_negotiated() {
+        if self.state.is_closed()
+            || !self.is_multipath_negotiated()
+            || self.abandoned_paths.contains(&path_id)
+        {
             return self.timers.stop(timer, self.qlog.with_time(now));
         }
 

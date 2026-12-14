@@ -2253,6 +2253,52 @@ fn late_ack_does_not_extend_path_idle_timeout() {
     );
 }
 
+#[test]
+fn late_packet_does_not_arm_the_idle_timer_of_an_abandoned_path() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
+    let mut pair = builder.connect();
+
+    let second_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let path_id = pair.open_path(Client, second_path, PathStatus::Available)?;
+    pair.drive();
+    let idle = Timer::PerPath(path_id, PathTimer::PathIdle);
+    assert!(pair.conn(Client).timer_pending(idle).is_some());
+
+    // A packet of the server is on the way when the client abandons the path.
+    pair.ping_path(Server, path_id)?;
+    pair.drive_server();
+    pair.close_path(Client, path_id, 0u8.into())?;
+    assert_eq!(pair.conn(Client).timer_pending(idle), None);
+    let received = pair.stats(Client).udp_rx.datagrams;
+    pair.time += Duration::from_millis(10);
+    pair.drive_client();
+    assert!(
+        pair.stats(Client).udp_rx.datagrams > received,
+        "the late packet arrived"
+    );
+    assert_eq!(
+        pair.conn(Client).timer_pending(idle),
+        None,
+        "the late packet armed the idle timer"
+    );
+
+    // PathDrained still removes the path.
+    pair.drive();
+    assert!(
+        core::iter::from_fn(|| pair.poll(Client)).any(|event| matches!(
+            event,
+            Event::Path(PathEvent::Discarded { id, .. }) if id == path_id
+        )),
+        "the path is discarded"
+    );
+    assert_eq!(pair.conn(Client).timer_pending(idle), None);
+    Ok(())
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
