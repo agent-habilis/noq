@@ -2940,7 +2940,8 @@ impl Connection {
 
     /// If needed, issues a new MAX_PATH_ID frame and new CIDs for any newly allowed paths
     fn set_max_path_id(&mut self, now: Instant, max_path_id: PathId) {
-        if max_path_id <= self.local_max_path_id {
+        // A drained connection is gone for the endpoint, so it must not ask for connection ids.
+        if max_path_id <= self.local_max_path_id || self.state.is_drained() {
             return;
         }
 

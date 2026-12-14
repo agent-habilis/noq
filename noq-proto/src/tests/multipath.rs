@@ -2981,3 +2981,25 @@ fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
     );
     Ok(())
 }
+
+/// The endpoint forgot a drained connection. A new path limit must not ask it for anything.
+#[test]
+fn raising_the_path_limit_of_a_drained_connection_is_quiet() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    // The raise must move the smaller of the two limits, or no connection id is due.
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(2);
+    builder
+        .server_transport_cfg
+        .max_concurrent_multipath_paths(8);
+    let mut pair = builder.connect();
+    pair.close(Client, 0, b"done");
+    pair.drive();
+    assert!(pair.is_drained(Client), "the client never drained");
+
+    pair.set_max_concurrent_paths(Client, 8)?;
+    pair.drive();
+    Ok(())
+}
