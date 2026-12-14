@@ -1,7 +1,7 @@
 name: Docs Preview
 
+# Not on pull requests: the job publishes the docs, and that needs a decision each time.
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       pr_number:
