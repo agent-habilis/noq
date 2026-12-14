@@ -3073,3 +3073,81 @@ fn late_handshake_done_after_path_zero_is_gone() -> TestResult {
     assert!(!pair.is_closed(Client), "the connection stays open");
     Ok(())
 }
+
+/// An off-path packet is not tracked. An ACK that has it as the largest packet has no send time
+/// for it, so it gives no RTT sample.
+#[test]
+fn acked_off_path_packet_gives_no_rtt_sample() -> TestResult {
+    let _guard = subscribe();
+    let second_client: SocketAddr = "[::1:2]:1".parse()?;
+    let mut routes = ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR, second_client],
+        [Pair::SERVER_ADDR, "[::2:2]:1".parse()?],
+    );
+    // Each packet arrives at once, so only the order of the calls below counts.
+    routes.set_latency(Duration::ZERO);
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal()
+        .with_routes(routes)
+        .connect();
+    // The probe of the client goes to an address with no route. Only the server's probe
+    // arrives.
+    pair.add_nat_traversal_address(Server, "[::9:9]:9".parse()?)?;
+    pair.add_nat_traversal_address(Client, second_client)?;
+    pair.drive();
+
+    // Keep the server's probe of the second client address. Its ACK goes to the first address
+    // and arrives now.
+    pair.initiate_nat_traversal_round(Client)?;
+    pair.drive_client();
+    pair.drive_server();
+    let mut probe = Vec::new();
+    let mut other = Vec::new();
+    while let Some((_, packet)) = pair.client.inbound.pop_first() {
+        if packet.dst_ip == Some(second_client.ip()) {
+            probe.push(packet);
+        } else {
+            other.push(packet);
+        }
+    }
+    assert!(!probe.is_empty(), "no probe from the server");
+    let now = pair.time;
+    for packet in other {
+        pair.client.inbound.push(now, packet);
+    }
+    pair.drive_client();
+
+    // The last acknowledged packet of the client is now old.
+    pair.time += Duration::from_secs(5);
+    pair.ping(Client);
+    pair.drive_client();
+    let mut to_server = Vec::new();
+    while let Some((_, packet)) = pair.server.inbound.pop_first() {
+        to_server.push(packet);
+    }
+
+    // The answer to the probe is off-path. No later packet of the client arrives, so it is the
+    // newest one that the server acknowledges.
+    let responses = pair.stats(Client).frame_tx.path_response;
+    let now = pair.time;
+    for packet in probe {
+        pair.client.inbound.push(now, packet);
+    }
+    pair.drive_client();
+    assert!(pair.stats(Client).frame_tx.path_response > responses);
+    while let Some((_, packet)) = pair.server.inbound.pop_first() {
+        if packet.remote == second_client {
+            to_server.push(packet);
+        }
+    }
+    for packet in to_server {
+        pair.server.inbound.push(now, packet);
+    }
+    pair.drive_server();
+    pair.drive_client();
+
+    let rtt = pair.conn(Client).rtt(PathId::ZERO).expect("path 0");
+    assert!(rtt < Duration::from_millis(100), "RTT {rtt:?}");
+    Ok(())
+}

@@ -3042,6 +3042,7 @@ impl Connection {
         if ack.largest >= self.spaces[space].for_path(path).next_packet_number {
             return Err(TransportError::PROTOCOL_VIOLATION("unsent packet acked"));
         }
+        let mut new_largest_tracked = false;
         // `Some(pn)` if this ACK raised `largest_acked_packet_pn`.
         let new_largest_pn = {
             let space = &mut self.spaces[space].for_path(path);
@@ -3055,6 +3056,7 @@ impl Connection {
                     // haven't sent. At worst, that will result in us spuriously reducing the
                     // congestion window.
                     space.largest_acked_packet_send_time = info.time_sent;
+                    new_largest_tracked = true;
                 }
                 Some(ack.largest)
             } else {
@@ -3127,7 +3129,9 @@ impl Connection {
             .congestion
             .on_end_acks(now, in_flight, app_limited, largest_ackd);
 
-        if new_largest_pn.is_some() && ack_eliciting_acked {
+        // Off-path packets are not tracked. With one of them as the largest, its send time is
+        // unknown and there is no sample.
+        if new_largest_tracked && ack_eliciting_acked {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
