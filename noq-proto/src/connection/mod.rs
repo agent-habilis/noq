@@ -308,6 +308,9 @@ pub struct Connection {
     /// [`Connection::local_cid_state`] since some of this has to be kept around for some
     /// time after a path is abandoned.
     abandoned_paths: AbandonedPaths,
+    /// Answers to a PATH_ABANDON for an id above the maximum that the peer announced. They
+    /// wait for its MAX_PATH_ID.
+    held_path_abandons: BTreeMap<PathId, TransportErrorCode>,
 
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
@@ -439,6 +442,7 @@ impl Connection {
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
             abandoned_paths: Default::default(),
+            held_path_abandons: Default::default(),
 
             n0_nat_traversal: Default::default(),
             qlog,
@@ -700,10 +704,18 @@ impl Connection {
         trace!(%path_id, "peer abandoned a path we never saw");
         self.abandoned_paths.insert(path_id);
 
-        self.spaces[SpaceId::Data]
-            .pending
-            .path_abandon
-            .insert(path_id, error_code.into());
+        // Above the maximum that the peer announced, the answer would close the connection
+        // (draft-ietf-quic-multipath-21 section 4). The MAX_PATH_ID of the peer can be late.
+        if path_id <= self.remote_max_path_id {
+            self.spaces[SpaceId::Data]
+                .pending
+                .path_abandon
+                .insert(path_id, error_code.into());
+        } else if self.held_path_abandons.len() < self.max_concurrent_paths.get() as usize {
+            // A peer that never raises its maximum can name new ids for ever: no more
+            // answers are kept than the paths that this side allows.
+            self.held_path_abandons.insert(path_id, error_code.into());
+        }
         self.drop_queued_path_frames(path_id);
         self.endpoint_events
             .push_back(EndpointEventInner::RetireResetToken(path_id));
@@ -5110,6 +5122,24 @@ impl Connection {
                 }
             }
 
+            // draft-ietf-quic-multipath-21 section 4: a multipath frame for a path id above the
+            // announced maximum is a connection error.
+            let named_path = match &frame {
+                Frame::PathAck(frame) => Some(frame.path_id),
+                Frame::PathAbandon(frame) => Some(frame.path_id),
+                Frame::PathStatusAvailable(frame) => Some(frame.path_id),
+                Frame::PathStatusBackup(frame) => Some(frame.path_id),
+                Frame::RetireConnectionId(frame) => frame.path_id,
+                _ => None,
+            };
+            if self.is_multipath_negotiated()
+                && named_path.is_some_and(|path_id| path_id > self.local_max_path_id)
+            {
+                return Err(TransportError::PROTOCOL_VIOLATION(
+                    "frame with a path id above the announced maximum",
+                ));
+            }
+
             match frame {
                 Frame::Crypto(frame) => {
                     self.read_crypto(SpaceId::Data, &frame, payload_len)?;
@@ -5461,9 +5491,7 @@ impl Connection {
                             trace!("peer abandoned path");
                         }
                         Err(ClosePathError::ClosedPath) => {
-                            if !self.abandoned_paths.contains(&path_id)
-                                && path_id <= self.local_max_path_id
-                            {
+                            if !self.abandoned_paths.contains(&path_id) {
                                 self.abandon_unseen_path(now, path_id, error_code.into());
                             } else {
                                 trace!("peer abandoned already closed path");
@@ -5535,6 +5563,11 @@ impl Connection {
                     // frames that do not increase the path id are ignored
                     if path_id > self.remote_max_path_id {
                         self.remote_max_path_id = path_id;
+                        let later = self
+                            .held_path_abandons
+                            .split_off(&path_id.saturating_add(1u8));
+                        let due = mem::replace(&mut self.held_path_abandons, later);
+                        self.spaces[SpaceId::Data].pending.path_abandon.extend(due);
                         self.issue_first_path_cids(now);
                         self.open_nat_traversed_paths(now);
                     }
@@ -6996,6 +7029,11 @@ impl Connection {
         path.congestion
             .window()
             .saturating_sub(path.in_flight.bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_held_path_abandons(&self) -> usize {
+        self.held_path_abandons.len()
     }
 
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running

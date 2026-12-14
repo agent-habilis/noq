@@ -212,18 +212,31 @@ fn thousand_failed_opens_keep_all_path_ids() -> TestResult {
     Ok(())
 }
 
-/// An id above the maximum grants nothing, and 1 id grants 1 new id only.
+/// An id above the maximum closes the connection (draft-ietf-quic-multipath-21 section 4), and 1
+/// id grants 1 new id only.
 #[test]
 fn abandon_above_the_maximum_or_repeated() -> TestResult {
+    for above in [8, 1000, u32::MAX] {
+        let mut pair = connect();
+        pair.conn_mut(Client).test_send_path_abandon([above]);
+        run(&mut pair, Duration::from_secs(5));
+        let mut code = None;
+        while let Some(event) = pair.poll(Server) {
+            if let Event::ConnectionLost {
+                reason: crate::ConnectionError::TransportError(error),
+            } = event
+            {
+                code = Some(error.code);
+            }
+        }
+        assert_eq!(
+            code,
+            Some(crate::TransportErrorCode::PROTOCOL_VIOLATION),
+            "id {above}"
+        );
+    }
+
     let mut pair = connect();
-    pair.conn_mut(Client)
-        .test_send_path_abandon([8, 9, 1000, u32::MAX]);
-    run(&mut pair, Duration::from_secs(5));
-    assert_eq!(
-        pair.conn(Server).test_path_ids(),
-        (7, 0, 0),
-        "above the maximum"
-    );
     for _ in 0..100 {
         pair.conn_mut(Client).test_send_path_abandon([3]);
         run(&mut pair, Duration::from_millis(500));
@@ -467,8 +480,10 @@ fn no_connection_ids_for_a_gone_path_above_the_remote_maximum() -> TestResult {
     assert!(alive(&mut pair));
     assert!(pair.conn(Client).test_has_remote_cids(PathId::from(4u8)));
     assert!(!pair.conn(Client).test_has_remote_cids(PathId::from(5u8)));
-    // Paths 0 to 7, less path 5.
-    assert_eq!(pair.server.local_cid_paths(server), 7);
+    // 8 entries are paths 0 to 8 less path 5: the peer got the answer, and replaced the id.
+    assert!(pair.conn(Client).test_has_remote_cids(PathId::from(8u8)));
+    assert!(!pair.conn(Client).test_has_remote_cids(PathId::from(9u8)));
+    assert_eq!(pair.server.local_cid_paths(server), 8);
     assert!(alive(&mut pair));
     Ok(())
 }
@@ -503,5 +518,77 @@ fn abandon_of_an_unseen_path_removes_its_reset_token() -> TestResult {
     run(&mut pair, Duration::from_secs(5));
     assert!(!pair.server.has_reset_token(server, path));
     assert!(alive(&mut pair));
+    Ok(())
+}
+
+/// The answer for an id above the maximum that the peer announced waits for that maximum.
+#[test]
+fn the_abandon_answer_waits_for_the_maximum_of_the_peer() -> TestResult {
+    let config = |paths| {
+        let mut config = TransportConfig {
+            initial_rtt: Duration::from_millis(10),
+            mtu_discovery_config: None,
+            ..Default::default()
+        };
+        config.max_concurrent_multipath_paths(paths);
+        config.keep_alive_interval(Some(Duration::from_secs(2)));
+        config
+    };
+    let mut builder = ConnPair::builder().with_routes(ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR],
+        [Pair::SERVER_ADDR],
+    ));
+    builder.server_transport_cfg = config(8);
+    builder.client_transport_cfg = config(2);
+    let mut pair = builder.connect();
+
+    pair.conn_mut(Client).test_send_path_abandon([5]);
+    run(&mut pair, Duration::from_secs(5));
+    assert!(alive(&mut pair));
+    assert_eq!(pair.stats(Client).frame_rx.path_abandon, 0);
+
+    pair.set_max_concurrent_paths(Client, 8)?;
+    run(&mut pair, Duration::from_secs(5));
+    assert!(alive(&mut pair));
+    assert_eq!(pair.stats(Client).frame_rx.path_abandon, 1);
+    Ok(())
+}
+
+/// A peer that never raises its maximum abandons one new id after the other. The answers held for
+/// it stay few, and they keep neither a timer nor the connection.
+#[test]
+fn held_abandon_answers_are_bounded() -> TestResult {
+    let config = |paths| {
+        let mut config = TransportConfig {
+            initial_rtt: Duration::from_millis(10),
+            mtu_discovery_config: None,
+            ..Default::default()
+        };
+        config.max_concurrent_multipath_paths(paths);
+        config.keep_alive_interval(Some(Duration::from_secs(2)));
+        config
+    };
+    let mut builder = ConnPair::builder().with_routes(ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR],
+        [Pair::SERVER_ADDR],
+    ));
+    builder.server_transport_cfg = config(4);
+    builder.client_transport_cfg = config(2);
+    let mut pair = builder.connect();
+
+    for _ in 0..20 {
+        let (max, _, _) = pair.conn(Server).test_path_ids();
+        pair.conn_mut(Client).test_send_path_abandon(2..=max);
+        run(&mut pair, Duration::from_secs(2));
+    }
+    assert!(alive(&mut pair));
+    let (max, _, _) = pair.conn(Server).test_path_ids();
+    assert!(max > 10, "the ids went on: {max}");
+    assert_eq!(pair.conn(Server).test_held_path_abandons(), 4);
+
+    pair.close(Server, 0, b"done");
+    pair.drive();
+    assert!(pair.is_drained(Server));
+    assert!(pair.is_drained(Client));
     Ok(())
 }
