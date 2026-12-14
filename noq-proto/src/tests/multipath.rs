@@ -2783,17 +2783,17 @@ fn drive_holding_back(
 /// The rate behind the limit on unconfirmed challenges: an unanswered path without an idle
 /// timeout re-sends a challenge each 2 s for as long as the connection lives.
 #[test]
-fn unanswered_path_sends_challenges_all_day() -> TestResult {
+fn unanswered_path_keeps_sending_challenges() -> TestResult {
     let _guard = subscribe();
     let (mut pair, network_path) = second_path_without_idle_timeout()?;
     pair.open_path(Client, network_path, PathStatus::Available)?;
     let before = pair.stats(Client).frame_tx.path_challenge;
 
-    drive_holding_back(&mut pair, network_path.remote, Duration::from_secs(86_400));
+    drive_holding_back(&mut pair, network_path.remote, Duration::from_secs(3_600));
 
     let sent = pair.stats(Client).frame_tx.path_challenge - before;
-    std::println!("path challenges in one day: {sent}");
-    assert!(sent > 40_000, "sent {sent}");
+    std::println!("path challenges in one hour: {sent}");
+    assert!(sent > 1_700, "sent {sent}");
     Ok(())
 }
 
