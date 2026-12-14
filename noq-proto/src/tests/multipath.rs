@@ -3026,3 +3026,50 @@ fn no_new_path_id_above_a_lowered_limit() -> TestResult {
     assert_eq!(pair.stats(Client).frame_rx.max_path_id, before);
     Ok(())
 }
+
+/// The server confirms the handshake late, after the client gave up path 0. The client still has
+/// its Handshake keys, and discards them when the confirmation arrives.
+#[test]
+fn late_handshake_done_after_path_zero_is_gone() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, client_config) = ConnPair::builder().enable_multipath().build_pair();
+    let client_ch = pair.begin_connect(client_config);
+    pair.drive_client();
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    pair.drive_client();
+
+    // The server gets the Finished of the client, and holds its HANDSHAKE_DONE back.
+    pair.server.drive_incoming(pair.time);
+    let events = pair
+        .server
+        .conn_events
+        .remove(&server_ch)
+        .expect("Finished arrived");
+    let server = pair.server.connections.get_mut(&server_ch).unwrap();
+    for event in events {
+        server.handle_event(event);
+    }
+    assert!(server.test_hold_handshake_done());
+
+    let mut pair = ConnPair::new(pair, client_ch, server_ch);
+    pair.drive_bounded(20);
+    let server_addr = pair.routes.public_server_addr();
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive_bounded(20);
+    pair.close_path(Client, PathId::ZERO, 0u8.into())?;
+    pair.drive_bounded(50);
+    assert!(
+        !pair.paths(Client).contains(&PathId::ZERO),
+        "path 0 is gone"
+    );
+
+    pair.conn_mut(Server).test_send_handshake_done();
+    pair.drive_bounded(20);
+    assert!(!pair.is_closed(Client), "the connection stays open");
+    Ok(())
+}

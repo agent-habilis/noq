@@ -4282,10 +4282,10 @@ impl Connection {
         pns.loss_time = None;
         pns.loss_probes = 0;
         let sent_packets = mem::take(&mut pns.sent_packets);
-        let path = self
-            .paths
-            .get_mut(&PathId::ZERO)
-            .expect("PathId::ZERO is alive while Initial/Handshake spaces exist");
+        // Path 0 can be gone before the keys are: a peer may confirm the handshake late.
+        let Some(path) = self.paths.get_mut(&PathId::ZERO) else {
+            return;
+        };
         for packet in sent_packets.into_values() {
             path.data.remove_in_flight(&packet);
         }
@@ -7941,6 +7941,15 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 
 #[cfg(test)]
 impl Connection {
+    /// Takes a queued HANDSHAKE_DONE off the send queue.
+    pub(crate) fn test_hold_handshake_done(&mut self) -> bool {
+        mem::take(&mut self.spaces[SpaceId::Data].pending.handshake_done)
+    }
+
+    pub(crate) fn test_send_handshake_done(&mut self) {
+        self.spaces[SpaceId::Data].pending.handshake_done = true;
+    }
+
     /// Queues PATH_ABANDON for any id.
     pub(crate) fn test_send_path_abandon(&mut self, ids: impl IntoIterator<Item = u32>) {
         for id in ids {
