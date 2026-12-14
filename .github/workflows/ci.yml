@@ -62,11 +62,12 @@ jobs:
         uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      - name: cargo check
+      - name: Remove the lock file
         shell: bash
-        run: |
-          rm -f Cargo.lock
-          cargo +nightly check -Z minimal-versions --workspace --exclude fuzz --all-features --lib --bins
+        run: rm -f Cargo.lock
+      # Not in bash: on Windows, the `link` of Git comes before the MSVC linker there.
+      - name: cargo check
+        run: cargo +nightly check -Z minimal-versions --workspace --exclude fuzz --all-features --lib --bins
 
   test-aws-lc-rs:
     name: Test aws-lc-rs crypto backend
