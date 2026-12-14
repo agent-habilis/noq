@@ -89,7 +89,7 @@ fn open_ids(pair: &ConnPair) -> u32 {
     max + 1 - abandoned
 }
 
-/// Delivers until the server handled `count` abandons, with the grant pending.
+/// Delivers until the server handled `count` abandons, with the drain timer pending.
 fn until_abandoned(pair: &mut ConnPair, count: u32) {
     let max = pair.conn(Server).test_path_ids().0;
     pair.drive_client();
@@ -107,8 +107,8 @@ fn until_abandoned(pair: &mut ConnPair, count: u32) {
     }
     assert_eq!(
         pair.conn(Server).test_path_ids().0,
-        max,
-        "the grant is pending"
+        max + 1,
+        "the id is replaced at once"
     );
 }
 
@@ -289,7 +289,7 @@ fn first_packet_arrives_after_the_grant() -> TestResult {
     late_first_packet(Duration::from_secs(30))
 }
 
-/// The MAX_PATH_ID that follows 3 PTO after the reply is lost.
+/// The MAX_PATH_ID that goes out with the reply is lost.
 #[test]
 fn lost_grant_is_sent_again() -> TestResult {
     let mut pair = connect();
@@ -304,8 +304,7 @@ fn lost_grant_is_sent_again() -> TestResult {
             "the PATH_ABANDON never arrived"
         );
     }
-    assert_eq!(pair.stats(Server).frame_tx.max_path_id, 0);
-    pair.drive_until_timer(Server, Timer::PerPath(id, PathTimer::PathDrained));
+    pair.drive_server();
     assert_eq!(pair.stats(Server).frame_tx.max_path_id, 1);
     pair.client.inbound.clear();
     run(&mut pair, Duration::from_secs(20));
@@ -590,5 +589,115 @@ fn held_abandon_answers_are_bounded() -> TestResult {
     pair.drive();
     assert!(pair.is_drained(Server));
     assert!(pair.is_drained(Client));
+    Ok(())
+}
+
+const SLOW: Duration = Duration::from_millis(500);
+
+fn slow_pair(paths: u32, latency: Duration) -> ConnPair {
+    let mut config = TransportConfig {
+        initial_rtt: latency * 2,
+        mtu_discovery_config: None,
+        ..Default::default()
+    };
+    config.max_concurrent_multipath_paths(paths);
+    config.keep_alive_interval(Some(Duration::from_secs(2)));
+    // `with_latency` has no effect on routes that are set after it.
+    let mut routes = ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR, addr("[::1:2]:1")],
+        [Pair::SERVER_ADDR, addr("[::2:2]:1")],
+    );
+    routes.set_latency(latency);
+    ConnPair::builder()
+        .with_transport_cfg(config)
+        .with_routes(routes)
+        .connect()
+}
+
+/// Runs for `duration` of simulated time, with no step past its end.
+fn run_for(pair: &mut ConnPair, duration: Duration) {
+    let end = pair.time + duration;
+    while pair.time < end {
+        pair.drive_client();
+        pair.drive_server();
+        pair.time += Duration::from_millis(1);
+    }
+}
+
+/// Every free id is taken by a path that the peer never sees. The open that waits for an id runs
+/// 2 round trips after those paths are given up, and not 3 PTO later.
+#[test]
+fn ids_of_unseen_paths_are_replaced_at_once() -> TestResult {
+    let mut pair = slow_pair(7, SLOW);
+    run_for(&mut pair, Duration::from_secs(5));
+    let mut unseen = Vec::new();
+    for _ in 0..6 {
+        unseen.push(pair.open_path(Client, dead(), PathStatus::Available)?);
+    }
+    assert!(
+        pair.open_path(Client, good(), PathStatus::Available)
+            .is_err()
+    );
+
+    for id in unseen {
+        pair.close_path(Client, id, 0u8.into())?;
+    }
+    // 2 round trips, first for the new path id and then for its connection ids, and a margin that
+    // is far below a drain of 3 PTO.
+    run_for(&mut pair, SLOW * 5);
+    pair.open_path(Client, good(), PathStatus::Available)?;
+    assert!(alive(&mut pair));
+    Ok(())
+}
+
+/// A peer that abandons each new id at once makes this side keep state for at most twice the
+/// path limit.
+#[test]
+fn draining_unseen_paths_are_bounded() -> TestResult {
+    let limit = 4;
+    let mut pair = slow_pair(limit, Duration::from_millis(10));
+    let server = *pair.server.connections.keys().next().unwrap();
+    let mut most = 0;
+    for _ in 0..100 {
+        let (max, _, _) = pair.conn(Server).test_path_ids();
+        pair.conn_mut(Client).test_send_path_abandon(1..=max);
+        run_for(&mut pair, Duration::from_millis(25));
+        most = most.max(pair.server.local_cid_paths(server));
+    }
+    assert!(alive(&mut pair));
+    assert!(most <= 2 * limit as usize, "state for {most} paths");
+    Ok(())
+}
+
+/// A late packet of an abandoned path causes no stateless reset, also when the id of the path was
+/// replaced already. The path keeps its connection ids for 3 PTO.
+#[test]
+fn late_packet_of_an_abandoned_path_causes_no_stateless_reset() -> TestResult {
+    let latency = Duration::from_millis(10);
+    let mut pair = slow_pair(8, latency);
+    let id = pair.open_path(Client, good(), PathStatus::Available)?;
+    pair.drive_client();
+    let mut held = Vec::new();
+    while let Some((_, packet)) = pair.server.inbound.pop_first() {
+        held.push(packet);
+    }
+    assert!(!held.is_empty());
+    pair.close_path(Client, id, 0u8.into())?;
+    run_for(&mut pair, latency * 3);
+    assert_eq!(pair.conn(Server).test_path_ids().1, 1);
+
+    let answers = |pair: &mut ConnPair| {
+        pair.server.outbound.clear();
+        let now = pair.time;
+        for packet in &held {
+            pair.server.inbound.push(now, packet.clone());
+        }
+        // A stateless reset is an answer of the endpoint. The connection sends nothing here.
+        pair.server.drive_incoming(now);
+        pair.server.outbound.len()
+    };
+    assert_eq!(answers(&mut pair), 0, "while the path drains");
+    run_for(&mut pair, Duration::from_secs(5));
+    assert!(answers(&mut pair) > 0, "the control: the ids are gone now");
     Ok(())
 }

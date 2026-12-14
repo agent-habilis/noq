@@ -24,9 +24,9 @@ use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
-    Dir, Duration, EndpointConfig, FourTuple, Frame, FxHashMap, INITIAL_MTU, Instant, MAX_CID_SIZE,
-    MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit,
-    TransportError, TransportErrorCode, VarInt,
+    Dir, Duration, EndpointConfig, FourTuple, Frame, FxHashMap, FxHashSet, INITIAL_MTU, Instant,
+    MAX_CID_SIZE, MAX_STREAM_COUNT, MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY,
+    TokenStore, Transmit, TransportError, TransportErrorCode, VarInt,
     cid_queue::CidQueue,
     config::{ServerConfig, TransportConfig},
     congestion::Controller,
@@ -311,6 +311,8 @@ pub struct Connection {
     /// Answers to a PATH_ABANDON for an id above the maximum that the peer announced. They
     /// wait for its MAX_PATH_ID.
     held_path_abandons: BTreeMap<PathId, TransportErrorCode>,
+    /// The abandoned paths that were never seen and still wait for their drain timer.
+    draining_unseen_paths: FxHashSet<PathId>,
 
     /// State for n0's (<https://n0.computer>) nat traversal protocol.
     n0_nat_traversal: n0_nat_traversal::State,
@@ -443,6 +445,7 @@ impl Connection {
             max_path_id_with_cids: PathId::ZERO,
             abandoned_paths: Default::default(),
             held_path_abandons: Default::default(),
+            draining_unseen_paths: Default::default(),
 
             n0_nat_traversal: Default::default(),
             qlog,
@@ -721,14 +724,21 @@ impl Connection {
             .push_back(EndpointEventInner::RetireResetToken(path_id));
 
         // Like a discarded path, this one keeps its connection ids for 3 PTO, so that a
-        // late packet does not trigger a stateless reset. The new path id waits for that
-        // too: a peer can name ids much faster than it can open paths, and this way it
-        // never holds more than the concurrent path limit allows.
+        // late packet does not trigger a stateless reset.
         self.timers.set(
             Timer::PerPath(path_id, PathTimer::PathDrained),
             now + 3 * self.max_pto_for_space(SpaceKind::Data),
             self.qlog.with_time(now),
         );
+
+        // The new path id does not wait for that. But a peer can name ids much faster than it
+        // can open paths, so only as many ids as the concurrent path limit drain ahead.
+        self.draining_unseen_paths.insert(path_id);
+        if self.draining_unseen_paths.len() <= self.max_concurrent_paths.get() as usize
+            && self.path_ids_in_use() < self.max_concurrent_paths.get()
+        {
+            self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+        }
     }
 
     /// Drops the queued and the unacknowledged frames that serve an abandoned path, so
@@ -2689,8 +2699,9 @@ impl Connection {
                             if self.paths.contains_key(&path_id) {
                                 self.discard_path(path_id, now);
                             } else {
-                                // A path we never saw: its id can be replaced now,
-                                // unless the application set the limit in the meantime.
+                                // A path we never saw: its id is replaced now, if it was
+                                // not replaced when the path was abandoned.
+                                self.draining_unseen_paths.remove(&path_id);
                                 if self.path_ids_in_use() < self.max_concurrent_paths.get() {
                                     self.set_max_path_id(
                                         now,
