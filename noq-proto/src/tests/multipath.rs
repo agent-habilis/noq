@@ -3003,3 +3003,26 @@ fn raising_the_path_limit_of_a_drained_connection_is_quiet() -> TestResult {
     pair.drive();
     Ok(())
 }
+
+/// A limit that the application lowered stops the new path id for an abandoned path.
+#[test]
+fn no_new_path_id_above_a_lowered_limit() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.set_max_concurrent_paths(Server, 1)?;
+    pair.drive();
+    let before = pair.stats(Client).frame_rx.max_path_id;
+
+    pair.close_path(Client, path_id, 0u8.into())?;
+    pair.drive();
+
+    assert_eq!(pair.stats(Client).frame_rx.max_path_id, before);
+    Ok(())
+}

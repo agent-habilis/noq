@@ -5495,7 +5495,10 @@ impl Connection {
                             self.qlog.with_time(now),
                         );
 
-                        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+                        // The id is replaced, unless the application lowered the limit.
+                        if self.path_ids_in_use() < self.max_concurrent_paths.get() {
+                            self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
+                        }
                     }
                 }
                 Frame::PathStatusAvailable(info) => {
