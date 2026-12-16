@@ -2042,7 +2042,10 @@ impl Connection {
         // Congestion control check.
         // Tail loss probes must not be blocked by congestion, or a deadlock could arise.
         let bytes_to_send = transmit.segment_size() as u64;
-        let need_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0;
+        let need_loss_probe = self.spaces[space_id].for_path(path_id).loss_probes > 0
+            // A PATH_CHALLENGE is the probe of its path: if lost challenges keep the bytes in flight
+            // at the window, no further challenge could validate the path.
+            || self.path_data(path_id).pending_challenge;
 
         if (can_send.other || can_send.space_specific) && !need_loss_probe && !can_send.close {
             let path = self.path_data(path_id);

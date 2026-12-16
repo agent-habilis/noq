@@ -573,6 +573,82 @@ fn open_path_validation_fails_client_side() -> TestResult {
     Ok(())
 }
 
+/// A path opened while the peer is unreachable validates once the peer is reachable again.
+///
+/// Every packet is lost for 25 s, so the client sends more PATH_CHALLENGEs than the initial
+/// congestion window holds (10 of 1200 bytes). The lost ones must leave the bytes in flight, or
+/// the client sends no further challenge. The new path uses an address that no validated path
+/// uses, so the client has to validate it.
+#[test]
+fn path_open_validates_after_outage() -> TestResult {
+    let _guard = subscribe();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut builder =
+        ConnPair::builder()
+            .enable_multipath()
+            .with_routes(ManyToManyRouting::from_routes(
+                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+            ));
+    // Path 0 sees no traffic during the outage, nothing may idle out.
+    builder.server_transport_cfg.max_idle_timeout = None;
+    builder.client_transport_cfg.max_idle_timeout = None;
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(None);
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(None);
+    // The keep-alive PING of the new path waits for the path to validate, and leaves with the
+    // next PATH_CHALLENGE in a packet that congestion control limits.
+    builder
+        .client_transport_cfg
+        .default_path_keep_alive_interval(Some(Duration::from_secs(1)));
+    let mut pair = builder.connect();
+
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: None,
+    };
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+
+    let outage_end = pair.time + Duration::from_secs(25);
+    let mut steps = 0;
+    while pair.time < outage_end {
+        assert!(
+            pair.blackhole_step(true, true),
+            "the connection went idle during the outage"
+        );
+        steps += 1;
+        assert!(steps < 10_000, "the outage did not end");
+    }
+    let sent = pair
+        .path_stats(Client, path_id)
+        .unwrap()
+        .frame_tx
+        .path_challenge;
+    assert!(sent >= 10, "only {sent} challenges were sent in the outage");
+    assert!(pair.path_stats(Server, path_id).is_none());
+
+    // The next challenge goes out within 1 PATH_CHALLENGE interval (2 s at most) of the end of
+    // the outage, and its response takes 1 round trip.
+    let deadline = pair.time + Duration::from_secs(6);
+    let mut established = false;
+    while !established && pair.time < deadline {
+        pair.step();
+        while let Some(event) = pair.poll(Client) {
+            established |=
+                matches!(event, Event::Path(PathEvent::Established { id }) if id == path_id);
+        }
+    }
+    assert!(
+        established,
+        "the path was not established within 6 s after the outage"
+    );
+    Ok(())
+}
+
 /// Client opens a path, then abandons, then calls open_path_ensure.
 ///
 /// In the end there should be an open path.
