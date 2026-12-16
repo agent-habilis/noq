@@ -3784,8 +3784,9 @@ impl Connection {
             // doesn't fire before the response has had time to arrive.
             let pto = last_ack_eliciting + duration;
             if result.is_none_or(|(earliest_pto, _)| pto < earliest_pto) {
-                if path.anti_amplification_blocked(1) {
-                    // Nothing would be able to be sent.
+                if self.side.is_server() && path.anti_amplification_blocked(1) {
+                    // Nothing would be able to be sent. Only a server has this limit (RFC 9000
+                    // 8.1): a client must probe a path that it has not validated yet.
                     continue;
                 }
                 if path.in_flight.ack_eliciting == 0 {

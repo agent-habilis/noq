@@ -649,6 +649,47 @@ fn path_open_validates_after_outage() -> TestResult {
     Ok(())
 }
 
+/// The client arms the PTO of a path that it has not validated.
+///
+/// The PATH_CHALLENGE of the path is ack-eliciting data in flight. If the PTO is never armed, the
+/// probes that RFC 9002 section 6.2 asks for are never sent. Only a server is limited by the
+/// anti-amplification budget (RFC 9000 section 8.1).
+#[test]
+fn path_open_unvalidated_arms_pto() -> TestResult {
+    let _guard = subscribe();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let builder =
+        ConnPair::builder()
+            .enable_multipath()
+            .with_routes(ManyToManyRouting::from_routes(
+                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+            ));
+    let mut pair = builder.connect();
+
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: None,
+    };
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive_client();
+    assert_eq!(
+        pair.path_stats(Client, path_id)
+            .unwrap()
+            .frame_tx
+            .path_challenge,
+        1
+    );
+    assert!(
+        pair.conn(Client)
+            .timer_pending(Timer::PerPath(path_id, PathTimer::LossDetection))
+            .is_some(),
+        "the PTO of the unvalidated path is not armed"
+    );
+    Ok(())
+}
+
 /// Client opens a path, then abandons, then calls open_path_ensure.
 ///
 /// In the end there should be an open path.
