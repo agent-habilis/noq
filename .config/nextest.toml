@@ -10,7 +10,7 @@ fail-fast = false
 #    cargo nextest run --ignore-default-filter -E 'test(~proptest::)'
 # Or use the proptests profile below which has a longer slow-timeout:
 #    PROPTEST_CASES=10000 cargo nextest run -P proptests
-default-filter = 'not test(~proptests::)'
+default-filter = 'not (test(~proptests::) | test(~congestion::bbr3::))'
 
 [profile.proptests]
 # Select this profile with -P proptests
@@ -18,7 +18,17 @@ default-filter = 'not test(~proptests::)'
 slow-timeout = '300s'
 default-filter = 'test(~proptests::)'
 
+[profile.bbr3]
+# BBR3 tests are slow to run, it's all a lot of CPU work though.
+slow-timeout = '15s'
+default-filter = 'test(~congestion::bbr3::)'
+
 [profile.ci]
 slow-timeout = { period = "5s", terminate-after = 3 }
 fail-fast = false
 default-filter = 'all()'
+
+[[profile.ci.overrides]]
+filter = 'test(congestion::bbr3)'
+platform = 'cfg(target_env = "musl")'
+slow-timeout = { period = "5s", terminate-after = 5 }

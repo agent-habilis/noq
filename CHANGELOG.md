@@ -2,7 +2,455 @@
 
 All notable changes to noq will be documented in this file.
 
-## [1.0.1](https://github.com/n0-computer/noq/compare/noq-v1.0.0..1.0.1) - 2026-06-29
+## [1.7.0](https://github.com/n0-computer/noq/compare/noq-v1.6.0..1.7.0) - 2026-12-09
+
+### ⛰️  Features
+
+- *(proto)* Add a pure Rust X25519MLKEM768 key exchange group for ring ([#937](https://github.com/n0-computer/noq/issues/937)) - ([0c53d8f](https://github.com/n0-computer/noq/commit/0c53d8f4843f556d9668fbe44eb2276e23eb11c1))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Make `Connection::authenticated()` succeed for a handshake that completed before the connection closed ([#923](https://github.com/n0-computer/noq/issues/923)) - ([61983fa](https://github.com/n0-computer/noq/commit/61983fab65cf737b084ce9df49bcb94169f5b937))
+- *(noq-proto)* Emit a path ID for lost packets in qlog ([#898](https://github.com/n0-computer/noq/issues/898)) - ([a1fa472](https://github.com/n0-computer/noq/commit/a1fa472c4b8560c127536970f8e56916f403d29c))
+- *(proto)* Let the initial window leave in one burst before the first RTT sample ([#922](https://github.com/n0-computer/noq/issues/922)) - ([4257960](https://github.com/n0-computer/noq/commit/42579602548be0d9578f81f5d0c0d010a8d71f28))
+- *(proto)* Zeroize the ML-KEM shared key in X25519MLKEM768 ([#941](https://github.com/n0-computer/noq/issues/941)) - ([a14224c](https://github.com/n0-computer/noq/commit/a14224c0c4379fa59f7ce39e142d21fb19650f07))
+- *(proto)* Send CONNECTION_CLOSE for a handshake rejected after thefirst Initial ([#943](https://github.com/n0-computer/noq/issues/943)) - ([e317614](https://github.com/n0-computer/noq/commit/e317614544b7a7fa6fa7a44b4f484dd59ff5c03b))
+
+### 🧪 Testing
+
+- *(proto)* Disable MTUD by default in tests ([#925](https://github.com/n0-computer/noq/issues/925)) - ([836d986](https://github.com/n0-computer/noq/commit/836d986ce423dfa93f3cf24fbbf87a1e64343e63))
+
+### ⚙️ Miscellaneous Tasks
+
+- Use the common cargo-deny workflow ([#930](https://github.com/n0-computer/noq/issues/930)) - ([e008658](https://github.com/n0-computer/noq/commit/e0086580dd979fc6344e808778cf367db4c71ab4))
+- Update lockfile to latest serde_json ([#938](https://github.com/n0-computer/noq/issues/938)) - ([026f177](https://github.com/n0-computer/noq/commit/026f17789c35b9f1dff2611c24910745abcb07d8))
+- Update aes-gcm to 0.11 ([#942](https://github.com/n0-computer/noq/issues/942)) - ([a71c8ca](https://github.com/n0-computer/noq/commit/a71c8ca629f818a9b21775de3cb4344616915fb4))
+
+## [noq-v1.6.0](https://github.com/n0-computer/noq/compare/noq-v1.5.0..noq-v1.6.0) - 2026-12-02
+
+### ⛰️  Features
+
+- Add per-stream incremental scheduling ([#859](https://github.com/n0-computer/noq/issues/859)) - ([b0877e0](https://github.com/n0-computer/noq/commit/b0877e0f88a92fa8cb1041151247cd0a7297fac1))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Port quinn's read_to_end limit fix ([#62](https://github.com/n0-computer/noq/issues/62)) - ([938eb7e](https://github.com/n0-computer/noq/commit/938eb7eec5a8b45dd2a8e1883e7f681b7b359824))
+- *(proto)* Refuse to retire connection IDs that were not sent ([#7](https://github.com/n0-computer/noq/issues/7)) - ([5e095e9](https://github.com/n0-computer/noq/commit/5e095e9e9311f5ca448df9c9697434e35784bfcb))
+- *(proto)* Avoid processing further packets once a connection is draining ([#30](https://github.com/n0-computer/noq/issues/30)) - ([2a568d2](https://github.com/n0-computer/noq/commit/2a568d2878d725b4b2a18b23a447565d97c777ac))
+- *(proto)* Cap the 3*PTO in the idle and close timers at 60 s ([#38](https://github.com/n0-computer/noq/issues/38)) - ([8ad1452](https://github.com/n0-computer/noq/commit/8ad14520143478cf61758087009a6d68d1d460a5))
+- *(proto)* Drop a stream's send buffer when it is reset ([#53](https://github.com/n0-computer/noq/issues/53)) - ([e08ea53](https://github.com/n0-computer/noq/commit/e08ea53c146c86839a8385d96fab492a60eadf40))
+- *(udp)* Honor IPv4 source addresses on Apple platforms ([#912](https://github.com/n0-computer/noq/issues/912)) - ([45dedb4](https://github.com/n0-computer/noq/commit/45dedb4784e422601c4e223ae6006c491cf25d96))
+
+### 🚜 Refactor
+
+- *(proto)* Avoid PathId allocation when building PATH_ACKS ([#901](https://github.com/n0-computer/noq/issues/901)) - ([9c5052e](https://github.com/n0-computer/noq/commit/9c5052e86e3ff4020e343632b7e388fb6f0dbef8))
+- *(proto)* Call the std-only float math through crate-root helpers ([#848](https://github.com/n0-computer/noq/issues/848)) - ([b36dc4d](https://github.com/n0-computer/noq/commit/b36dc4de8e6859a71ff7df23452411bd3e1c7b64))
+- *(proto)* Store sent packets in runs of packet numbers ([#72](https://github.com/n0-computer/noq/issues/72)) - ([4797f92](https://github.com/n0-computer/noq/commit/4797f923b4311254196118a1d73605fa8cd2685a))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update lockfile to `pin-project-lite`@v0.2.19 - ([1cb2315](https://github.com/n0-computer/noq/commit/1cb231599db6168e1b5d7f1fa9788b68b3420115))
+- Release - ([e7ccaf7](https://github.com/n0-computer/noq/commit/e7ccaf74afc63b29003f48c817cb6ac4260684a9))
+
+### Deps
+
+- Bump url for RUSTSEC-2026-0592 ([#909](https://github.com/n0-computer/noq/issues/909)) - ([53c51e2](https://github.com/n0-computer/noq/commit/53c51e2249a8cabf998ac386f8a425c22b716427))
+
+## [noq-v1.5.0](https://github.com/n0-computer/noq/compare/noq-v1.4.0..noq-v1.5.0) - 2026-11-19
+
+### ⛰️  Features
+
+- *(noq-proto)* Deprecate send_fairness and remove unfair scheduling ([#835](https://github.com/n0-computer/noq/issues/835)) - ([a78daf8](https://github.com/n0-computer/noq/commit/a78daf871419d9ebec591d40ba5a08aff1eba854))
+- *(proto)* Implement `noq_proto::SendStream::set_affinity` ([#836](https://github.com/n0-computer/noq/issues/836)) - ([07047ff](https://github.com/n0-computer/noq/commit/07047ffa934760a8e9bd462f26fc457901a358c2))
+- Bump minor version number to fix semver CI ([#857](https://github.com/n0-computer/noq/issues/857)) - ([eece61a](https://github.com/n0-computer/noq/commit/eece61a9d0e2542e2122d6b83ab5191954038ae3))
+- Allow streams to set an affinity for a path, simple version ([#881](https://github.com/n0-computer/noq/issues/881)) - ([2f3ba68](https://github.com/n0-computer/noq/commit/2f3ba68ab18329697a5c4b8330ff1e93fa1b78ce))
+
+### 🐛 Bug Fixes
+
+- *(ci)* Bump deps for illumos ([#856](https://github.com/n0-computer/noq/issues/856)) - ([c1c4950](https://github.com/n0-computer/noq/commit/c1c49506745c5581d57fc986b5b6f17e02af5e69))
+- *(perf)* Don't enable qlog feature in perf binary ([#850](https://github.com/n0-computer/noq/issues/850)) - ([a80c82e](https://github.com/n0-computer/noq/commit/a80c82e49734aa76d6c7808238b9e7a0a900e627))
+- *(proto)* Coalesce contiguous chunks during defragment ([#866](https://github.com/n0-computer/noq/issues/866)) - ([3ff2822](https://github.com/n0-computer/noq/commit/3ff2822f9e6ef327501f75cd6bc0f7d0f3e9b76a))
+- *(proto)* Keep unread data when compacting an unordered stream ([#867](https://github.com/n0-computer/noq/issues/867)) - ([b70f1f2](https://github.com/n0-computer/noq/commit/b70f1f2e444d3afdfb7a0cdf2b3d9f14c859a2ea))
+- *(proto)* Track the key update boundary per path ([#869](https://github.com/n0-computer/noq/issues/869)) - ([bb9a5ed](https://github.com/n0-computer/noq/commit/bb9a5edca13c513003e875b02b9b0c4be667658d))
+- *(udp)* Handle receive errors before truncation flags in recv_single ([#884](https://github.com/n0-computer/noq/issues/884)) - ([04807b6](https://github.com/n0-computer/noq/commit/04807b674cff617cbac323256416dc4779ccf7c2))
+
+### 🧪 Testing
+
+- Increase local slow-tests timeout ([#860](https://github.com/n0-computer/noq/issues/860)) - ([9672cac](https://github.com/n0-computer/noq/commit/9672cac792ca3a8b0059f2c8adc80140973b761f))
+- Additional stream affinity tests ([#890](https://github.com/n0-computer/noq/issues/890)) - ([5773596](https://github.com/n0-computer/noq/commit/577359636cbf47fd3997d98c1ff47d77f20b497b))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(ci)* Migrate CI runners mostly to blacksmith ([#861](https://github.com/n0-computer/noq/issues/861)) - ([2d7214a](https://github.com/n0-computer/noq/commit/2d7214a98e8df1f4263c820f8baa616fa3613b10))
+- *(ci)* Fix workflows for test binaries locations ([#896](https://github.com/n0-computer/noq/issues/896)) - ([4f5b094](https://github.com/n0-computer/noq/commit/4f5b094f98f9932044c0d0b25adb1561245e0885))
+- Use shared minimal-crates worksflow ([#862](https://github.com/n0-computer/noq/issues/862)) - ([70fdbfa](https://github.com/n0-computer/noq/commit/70fdbfa24ea2a96646572d40d58ea7d3a2e4d7e6))
+- Upgrade async-executor and allow warnings in patchbay build ([#888](https://github.com/n0-computer/noq/issues/888)) - ([99ad1cc](https://github.com/n0-computer/noq/commit/99ad1cc0c7a967f156b72ca7fa789919a68e2b1e))
+- Humantime is unmaintained ([#900](https://github.com/n0-computer/noq/issues/900)) - ([d2367f4](https://github.com/n0-computer/noq/commit/d2367f41c7342fcd3e8d620749a66dc370d731eb))
+- Update issue template checkboxes ([#897](https://github.com/n0-computer/noq/issues/897)) - ([bb1c63e](https://github.com/n0-computer/noq/commit/bb1c63ee620b622281bfad8330b9a5a14e73372a))
+- Release - ([c7b87d5](https://github.com/n0-computer/noq/commit/c7b87d5843c2335c8a15b21324fb4fce99572ed8))
+
+### Deps
+
+- Bump tokio for RUSTSEC-2026-0386 ([#868](https://github.com/n0-computer/noq/issues/868)) - ([2f667bd](https://github.com/n0-computer/noq/commit/2f667bd06acefaf002f03bffeef43b94e07f6a9a))
+
+## [noq-v1.4.0](https://github.com/n0-computer/noq/compare/noq-v1.3.0..noq-v1.4.0) - 2026-10-20
+
+### ⛰️  Features
+
+- *(proto)* Add `{Connection,Path}Stats::sent_{packets,bytes}` ([#740](https://github.com/n0-computer/noq/issues/740)) - ([89ed00c](https://github.com/n0-computer/noq/commit/89ed00c31297c2127d1697a7b63983d60fd02ecb))
+- *(proto)* Expose BBR bandwidth estimate in path stats ([#823](https://github.com/n0-computer/noq/issues/823)) - ([dcb8949](https://github.com/n0-computer/noq/commit/dcb8949c3bd6fbb39469e8f415b07e0b179fe2e4))
+- *(udp)* Deprecate `UdpSocketState::send` ([#823](https://github.com/n0-computer/noq/issues/823)) - ([31032ff](https://github.com/n0-computer/noq/commit/31032ff12dc56b52cfff787e80adce3c0c0d6786))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Wake endpoint waiters when the driver is dropped ([#824](https://github.com/n0-computer/noq/issues/824)) - ([cf1bc66](https://github.com/n0-computer/noq/commit/cf1bc6686cf1d5c4fde0b7ae8d7b7c95705a86fc))
+- *(noq)* Surface non-`WouldBlock` recv errors from `poll_recv` ([#823](https://github.com/n0-computer/noq/issues/823)) - ([099284e](https://github.com/n0-computer/noq/commit/099284e75b4d5dcb4910526bb6f1ce05976ce7c8))
+- *(noq)* Ignore EMSGSIZE error triggered by ICMP Frag Needed (Path To Big) ([#823](https://github.com/n0-computer/noq/issues/823)) - ([c3cac8a](https://github.com/n0-computer/noq/commit/c3cac8afa73f86994bf7372929fe12d48fe2b07e))
+- *(noq)* Reuse one receive buffer per batch instead of allocating per datagram ([#823](https://github.com/n0-computer/noq/issues/823)) - ([941eef9](https://github.com/n0-computer/noq/commit/941eef952f81d300fecbbf8c574c3b146a79d364))
+- *(proto)* Report time threshold losses correctly in qlog ([#827](https://github.com/n0-computer/noq/issues/827)) - ([475b142](https://github.com/n0-computer/noq/commit/475b14225955c3376a83fbdf2a15aaca5ab2daa2))
+- *(proto)* Match unspecified local IP when sending connection close ([#822](https://github.com/n0-computer/noq/issues/822)) - ([34ec969](https://github.com/n0-computer/noq/commit/34ec96917cb21300d929145520aeb40870ddc814))
+- *(proto)* Do not coalesce into a too small datagram tail ([#792](https://github.com/n0-computer/noq/issues/792)) - ([f916a5c](https://github.com/n0-computer/noq/commit/f916a5c57df07516da1400079acec879072d223a))
+- *(proto)* Yield error on too many gaps in assembler ([#823](https://github.com/n0-computer/noq/issues/823)) - ([61302fd](https://github.com/n0-computer/noq/commit/61302fd3f06ed8987984cbf62e66c9a34ac7c474))
+- *(proto)* Congestion: saturate CUBIC window increment to avoid overflow ([#823](https://github.com/n0-computer/noq/issues/823)) - ([d7f3a88](https://github.com/n0-computer/noq/commit/d7f3a883bdd8a96affb9dea50f90778f71ca62fa))
+- *(proto)* Allow the cwnd to be filled exactly ([#823](https://github.com/n0-computer/noq/issues/823)) - ([9612584](https://github.com/n0-computer/noq/commit/9612584d78ecc448f71a17c829442163c9b8d132))
+- *(proto)* Pass CID length/lifetime to Connection::new directly ([#823](https://github.com/n0-computer/noq/issues/823)) - ([9fc7f70](https://github.com/n0-computer/noq/commit/9fc7f7086d7fbce668c792136e086f0752f04a90))
+- *(proto)* Bound assembler chunk count regardless of over-allocation ([#823](https://github.com/n0-computer/noq/issues/823)) - ([b08b5e1](https://github.com/n0-computer/noq/commit/b08b5e1ad4952f2a1547104eaee15695321be71f))
+- *(proto)* Check limits when processing already retired CIDs ([#823](https://github.com/n0-computer/noq/issues/823)) - ([78a4b2e](https://github.com/n0-computer/noq/commit/78a4b2eed587efce4ff022b3ffd12b29a1a7c6ad))
+- *(proto)* Limit total memory used to buffer incoming datagrams ([#823](https://github.com/n0-computer/noq/issues/823)) - ([2ea64e1](https://github.com/n0-computer/noq/commit/2ea64e1378b2d541c6691c9f4c5f20b7d61b082a))
+- *(proto)* Limit total memory used to buffer outgoing datagrams ([#823](https://github.com/n0-computer/noq/issues/823)) - ([09dd4ee](https://github.com/n0-computer/noq/commit/09dd4ee6c7245ca5d7c418331e002c0b4b6b9806))
+- *(proto)* Treat an equal-size delivery as evidence against a preceding loss burst ([#823](https://github.com/n0-computer/noq/issues/823)) - ([dd77a46](https://github.com/n0-computer/noq/commit/dd77a46be41f26f26b54b62323455f270c7f1add))
+- *(proto)* Apply RFC 9000 §12.4 packet-type rules to CONNECTION_CLOSE ([#823](https://github.com/n0-computer/noq/issues/823)) - ([5fecec8](https://github.com/n0-computer/noq/commit/5fecec88f4835bcf62050c37a2b7ab3e882059fe))
+- *(proto)* Allow the cwnd to be filled exactly - ([acfec5f](https://github.com/n0-computer/noq/commit/acfec5f04cd9e3923bc3b5c47b5d7667bee1e5ee))
+- *(proto)* Issue flow control credit once for streams both stopped and reset ([#842](https://github.com/n0-computer/noq/issues/842)) - ([13b93f7](https://github.com/n0-computer/noq/commit/13b93f70aec5cd0155fff794204fc256523db799))
+- *(quinn-udp)* Avoid permanent `EWOULDBLOCK` from macOS `sendmsg` kernel bug - ([3d59275](https://github.com/n0-computer/noq/commit/3d59275b295e18b9a6126f70aa4f3a5959655e2a))
+- *(quinn-udp)* Add a per-send `EMSGSIZE` safety net - ([b33c61c](https://github.com/n0-computer/noq/commit/b33c61c0d086e6c18de9615385de5420b19c44ca))
+- *(udp)* Handle EIO from sendmsg in the cmsg fallback ([#823](https://github.com/n0-computer/noq/issues/823)) - ([68e27fa](https://github.com/n0-computer/noq/commit/68e27fa85fc3c5f14b8b503880eb305a88685cbd))
+- *(udp)* Avoid permanent `EWOULDBLOCK` from macOS `sendmsg` kernel bug ([#823](https://github.com/n0-computer/noq/issues/823)) - ([9c42264](https://github.com/n0-computer/noq/commit/9c42264c58571de45f648d87dbf45fde6315c39c))
+- *(udp)* Add a per-send `EMSGSIZE` safety net ([#823](https://github.com/n0-computer/noq/issues/823)) - ([49477cf](https://github.com/n0-computer/noq/commit/49477cf094c9b80d5a8a87f62a0e36ac5d7be36b))
+- *(udp)* Read cmsg payloads unaligned ([#823](https://github.com/n0-computer/noq/issues/823)) - ([215f49e](https://github.com/n0-computer/noq/commit/215f49ecad7faf4b2f0a392652b53df6fed7201f))
+
+### 🚜 Refactor
+
+- *(proto)* Take items from core and alloc where std re-exports them ([#838](https://github.com/n0-computer/noq/issues/838)) - ([71c390c](https://github.com/n0-computer/noq/commit/71c390caa7e0655383aae58603e3714c8a7ccad8))
+- *(proto)* Factor out DatagramBuffer for queues in either direction ([#823](https://github.com/n0-computer/noq/issues/823)) - ([1c51be5](https://github.com/n0-computer/noq/commit/1c51be56cb2814e6983e37648eab08196c020304))
+- *(proto)* Name the hash map types through crate-root aliases ([#845](https://github.com/n0-computer/noq/issues/845)) - ([117e54c](https://github.com/n0-computer/noq/commit/117e54cb84c89b1bea4502957ff754da4e193aa7))
+
+### 📚 Documentation
+
+- *(noq)* Document why the receive batch is copied into a reusable buffer ([#823](https://github.com/n0-computer/noq/issues/823)) - ([246c7e4](https://github.com/n0-computer/noq/commit/246c7e4a8a65f30d2d0f846f7a690c548ab89364))
+- *(noq)* Document cancellation safety for accept_uni, accept_bi and read_datagram ([#823](https://github.com/n0-computer/noq/issues/823)) - ([56522d8](https://github.com/n0-computer/noq/commit/56522d838fcb3f25e56d88f85283d170816e9cb9))
+- *(quinn)* Document cancellation safety for accept_uni, accept_bi and read_datagram - ([8663c76](https://github.com/n0-computer/noq/commit/8663c761776fb3bf10265ab649991b9503e22491))
+- Adjust contributor guidelines and add new ai policy ([#832](https://github.com/n0-computer/noq/issues/832)) - ([1137456](https://github.com/n0-computer/noq/commit/11374569dec9d62bf1b4b54dbf35bd7a9d54669f))
+
+### ⚡ Performance
+
+- *(proto)* Replace the assembler BinaryHeap with a sorted VecDeque ([#823](https://github.com/n0-computer/noq/issues/823)) - ([4523eaa](https://github.com/n0-computer/noq/commit/4523eaa63c54278f4a381caeaf3bb43a379a67b3))
+
+### 🧪 Testing
+
+- *(proto)* Fix flaky open_path_validation_fails_server_side ([#797](https://github.com/n0-computer/noq/issues/797)) - ([1a26a8b](https://github.com/n0-computer/noq/commit/1a26a8b064d21e316fe6769f068617975bd8a27b))
+- *(proto)* Keep test connections on their initial keys ([#798](https://github.com/n0-computer/noq/issues/798)) - ([c9b1ac9](https://github.com/n0-computer/noq/commit/c9b1ac98988bee5886e4ecb754e67e50e5e728fe))
+- *(proto)* Test that CONNECTION_CLOSE is sent even when congestion blocked ([#823](https://github.com/n0-computer/noq/issues/823)) - ([a17c35e](https://github.com/n0-computer/noq/commit/a17c35e55ab5c85a7f3aedc7d2127915ee3a3e59))
+- *(proto)* `port connection_close_while_congestion_blocked` to noq's api - ([f268351](https://github.com/n0-computer/noq/commit/f2683512842299dcc6f99fa78471f9efdee6ab8d))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(ci)* Bump android tool versions and bump rustls due to RUSTSEC ([#821](https://github.com/n0-computer/noq/issues/821)) - ([92361d2](https://github.com/n0-computer/noq/commit/92361d2283346c9b6a414016c080a170e4d4049b))
+- *(ci)* Use safer self-repo syntax ([#830](https://github.com/n0-computer/noq/issues/830)) - ([230cfde](https://github.com/n0-computer/noq/commit/230cfde328f4faa26eb3c3dc815cefe19fe8e7b9))
+- *(ci)* Set pinact cooldown to only 6 days ([#829](https://github.com/n0-computer/noq/issues/829)) - ([5af2505](https://github.com/n0-computer/noq/commit/5af2505d962b57a2f36ae1b7f0ba6e6a36a49276))
+- *(deps)* Bump bytes from 1.11.1 to 1.12.0 - ([19380de](https://github.com/n0-computer/noq/commit/19380de0d3a31c08bb82eb58210bb12dc9e5bd2a))
+- *(deps)* Bump actions/checkout from 6 to 7 - ([9fcc80e](https://github.com/n0-computer/noq/commit/9fcc80ebd95f5a640303ffb9229340a4eb36136f))
+- *(deps)* Bump anyhow from 1.0.102 to 1.0.103 - ([bed3c76](https://github.com/n0-computer/noq/commit/bed3c76f25787c72fd2539255b3d5e762bd86553))
+- *(deps)* Bump rustls from 0.23.38 to 0.23.41 - ([953b466](https://github.com/n0-computer/noq/commit/953b466747e667a9dfda0596b8051a0644f8333d))
+- *(deps)* Bump rustc-hash from 2.1.2 to 2.1.3 - ([c43591c](https://github.com/n0-computer/noq/commit/c43591cd1307dbd995a6765c8d84320cf0936ebe))
+- *(deps)* Bump aws-lc-rs from 1.16.3 to 1.17.1 - ([75339b2](https://github.com/n0-computer/noq/commit/75339b2c16b7b800980e3fac0673e2035bbfe654))
+- *(deps)* Bump rustls-pki-types from 1.14.0 to 1.15.0 - ([74d329c](https://github.com/n0-computer/noq/commit/74d329ce19b4090d724abf152ef23eaab64e9526))
+- *(deps)* Bump rand from 0.10.1 to 0.10.2 - ([974df91](https://github.com/n0-computer/noq/commit/974df919e1456d1ab3f51dd5a9a5bbd7d39a202c))
+- *(deps)* Bump tinyvec from 1.11.0 to 1.12.0 - ([e070976](https://github.com/n0-computer/noq/commit/e0709760798ee3fc5179a1180b5db49be4f4ec46))
+- *(deps)* Bump bytes from 1.12.0 to 1.12.1 - ([f8b8795](https://github.com/n0-computer/noq/commit/f8b87955347296dd74413ea8da56d49f99cbd677))
+- *(deps)* Bump serde_with from 3.20.0 to 3.21.0 - ([d7f2002](https://github.com/n0-computer/noq/commit/d7f2002b20438d07374ab43119e1eee578ad193b))
+- *(deps)* Bump hdrhistogram from 7.5.4 to 7.6.0 - ([949ea47](https://github.com/n0-computer/noq/commit/949ea473cbf95f56ea51c599fc9143628a5118d8))
+- *(deps)* Bump thiserror from 2.0.18 to 2.0.19 - ([8970c06](https://github.com/n0-computer/noq/commit/8970c0659c7ddccbf163991e35ed51b4b545b14c))
+- *(deps)* Bump actions/setup-node from 6 to 7 - ([445eb15](https://github.com/n0-computer/noq/commit/445eb15cd2a8872744f696c0ef5fe1c7980b865c))
+- *(deps)* Bump futures-io from 0.3.32 to 0.3.33 - ([068e710](https://github.com/n0-computer/noq/commit/068e710ecbc567f3ace52fb7c242eb3d41621d63))
+- *(deps)* Bump cfg_aliases from 0.2.1 to 0.2.2 - ([b4831b1](https://github.com/n0-computer/noq/commit/b4831b10da61856086164d5f64be9905bc523ea7))
+- *(deps)* Bump rustls from 0.23.41 to 0.23.42 - ([fec2f89](https://github.com/n0-computer/noq/commit/fec2f8960df489767bfccef5b08b72013f1b992a))
+- *(deps)* Bump rustls-pki-types from 1.15.0 to 1.15.1 - ([56b4d79](https://github.com/n0-computer/noq/commit/56b4d79591c8234d0c34804960a7ea6896b9f2bf))
+- *(deps)* Bump tokio from 1.52.0 to 1.53.1 - ([3873a9e](https://github.com/n0-computer/noq/commit/3873a9e208128a36c5d9e08de81c7ae30560479b))
+- *(deps)* Bump serde_json from 1.0.150 to 1.0.151 - ([59c0a3c](https://github.com/n0-computer/noq/commit/59c0a3c1f006d3561e86c509a8445d081a140df8))
+- *(deps)* Bump aws-lc-rs from 1.17.1 to 1.17.3 - ([6202d9b](https://github.com/n0-computer/noq/commit/6202d9b9034111d8704de77c15f4fa5ee4a72e05))
+- *(deps)* Bump libc from 0.2.185 to 0.2.189 - ([81040ed](https://github.com/n0-computer/noq/commit/81040ed2108664edead7f928e576c9067305c135))
+- *(noq)* Replace `tracing_futures` with `tracing::instrument` ([#823](https://github.com/n0-computer/noq/issues/823)) - ([d37a591](https://github.com/n0-computer/noq/commit/d37a59171c0fb4d3617d67221f72bd2c0ad57276))
+- *(proto)* Fix typo ([#823](https://github.com/n0-computer/noq/issues/823)) - ([56a8508](https://github.com/n0-computer/noq/commit/56a85081c3f8b0d45c764e67f70a0c1cf570debf))
+- *(proto)* Route locally-created CIDs via RouteDatagramTo ([#823](https://github.com/n0-computer/noq/issues/823)) - ([fdd4087](https://github.com/n0-computer/noq/commit/fdd408710fe4d2eadd6d9962ff1edfd2cf20118d))
+- *(proto)* Fix typo - ([ba29458](https://github.com/n0-computer/noq/commit/ba294586bd91bba94a9085d83a599e486b9d0656))
+- *(udp)* Deprecate `UdpSocketState::send` - ([148d760](https://github.com/n0-computer/noq/commit/148d760d8845dc6315d554a39a1f1f83a4134bfe))
+- Pass CID length/lifetime to Connection::new directly - ([c9008d0](https://github.com/n0-computer/noq/commit/c9008d05a9ca349d90d695fadaf23665d6be9134))
+- Route locally-created CIDs via RouteDatagramTo - ([97a5386](https://github.com/n0-computer/noq/commit/97a5386e06b8574fb013b462ae1a6f2b0c4dba3e))
+- Treat an equal-size delivery as evidence against a preceding loss burst ([#2792](https://github.com/n0-computer/noq/issues/2792)) - ([b0afb6e](https://github.com/n0-computer/noq/commit/b0afb6e6fb2261ee1c6a1f69f396627e80ff4fb7))
+- Apply RFC 9000 §12.4 packet-type rules to CONNECTION_CLOSE ([#2804](https://github.com/n0-computer/noq/issues/2804)) - ([d5d5b97](https://github.com/n0-computer/noq/commit/d5d5b978c2b82e95beba3ed652c80e903e716a90))
+- Replace the assembler BinaryHeap with a sorted VecDeque ([#2803](https://github.com/n0-computer/noq/issues/2803)) - ([ba18f6c](https://github.com/n0-computer/noq/commit/ba18f6c12ad96a66c92d38471eb3370b7bd68337))
+- Release - ([34f75c4](https://github.com/n0-computer/noq/commit/34f75c49f93de5e2ff943483cabc5b6d0c5df918))
+
+### Build
+
+- *(deps)* Bump h2 from 0.4.13 to 0.4.17 ([#2797](https://github.com/n0-computer/noq/issues/2797)) - ([d6f30fa](https://github.com/n0-computer/noq/commit/d6f30fa11f6f80c938e9d3c0586d9527fedd52dc))
+
+### Congestion
+
+- Saturate CUBIC window increment to avoid overflow - ([a1931ab](https://github.com/n0-computer/noq/commit/a1931ab8c37e09d915ad1dcb846624ccd72e04a9))
+
+### Proto
+
+- Yield error on too many gaps in assembler - ([fed0321](https://github.com/n0-computer/noq/commit/fed0321a9a672819662caab37f5662f1ad91308e))
+- Bound assembler chunk count regardless of over-allocation - ([4b88c94](https://github.com/n0-computer/noq/commit/4b88c9403a3bfebd7910dd1f6173882d5bbbebce))
+- Extract method for checking CID retirements - ([d0f66d2](https://github.com/n0-computer/noq/commit/d0f66d22941a89f3d82a61a137bc9da286fc3f05))
+- Check limits when processing already retired CIDs - ([77a74a9](https://github.com/n0-computer/noq/commit/77a74a92901dd2ecae60eeab35b8f76a8e01c030))
+- Expose BBR bandwidth estimate in path stats ([#2802](https://github.com/n0-computer/noq/issues/2802)) - ([766cca4](https://github.com/n0-computer/noq/commit/766cca4822fbd009481d339767d8d85769c2a5f3))
+
+### Quinn-proto
+
+- Extract register_connection from add_connection - ([c8b02d1](https://github.com/n0-computer/noq/commit/c8b02d1a9dda7aa93222c476079a7fd06160667b))
+
+### Quinn-udp
+
+- Handle EIO from sendmsg in the cmsg fallback - ([8983761](https://github.com/n0-computer/noq/commit/89837617fe4f207dffd1179809c3ef6e7ee4293e))
+
+## [noq-v1.3.0](https://github.com/n0-computer/noq/compare/noq-v1.2.0..noq-v1.3.0) - 2026-09-09
+
+### ⛰️  Features
+
+- *(proto)* Add batch send/recv APIs ([#735](https://github.com/n0-computer/noq/issues/735)) - ([bde8f94](https://github.com/n0-computer/noq/commit/bde8f94c43d3c89b5fee02354a12e8c01d651abf))
+
+### ⚙️ Miscellaneous Tasks
+
+- Update PR template to mention API changes ([#796](https://github.com/n0-computer/noq/issues/796)) - ([24312a7](https://github.com/n0-computer/noq/commit/24312a79839fd3252a7cc3d2a0a3f6c613a74083))
+- Release - ([c1f4115](https://github.com/n0-computer/noq/commit/c1f411562e6078852749b8bcf1190523096a107f))
+
+## [noq-v1.2.0](https://github.com/n0-computer/noq/compare/noq-v1.1.0..noq-v1.2.0) - 2026-08-24
+
+### ⛰️  Features
+
+- *(proto)* Sync bbrv3 from quinn ([#785](https://github.com/n0-computer/noq/issues/785)) - ([64a7e4c](https://github.com/n0-computer/noq/commit/64a7e4cb9b11def5fbfc4cc419df4bfe58a94ee2))
+- *(udp)* Support wasm32-wasip2 ([#773](https://github.com/n0-computer/noq/issues/773)) - ([f07006e](https://github.com/n0-computer/noq/commit/f07006e735ba0ea8624601f5e18b16bc7fe6f127))
+
+### 🐛 Bug Fixes
+
+- *(proto)* Correctly set per path idle timer ([#771](https://github.com/n0-computer/noq/issues/771)) - ([f1ae905](https://github.com/n0-computer/noq/commit/f1ae90533aad86942b7fdc6562744006268989b3))
+- *(proto)* Ignore coalesced datagram tail for unknown path ([#782](https://github.com/n0-computer/noq/issues/782)) - ([898cea7](https://github.com/n0-computer/noq/commit/898cea7d0358201c99b8c8419c792dc5d43e2202))
+- *(udp)* Disable SO_TIMESTAMPNS for now ([#776](https://github.com/n0-computer/noq/issues/776)) - ([20d6fec](https://github.com/n0-computer/noq/commit/20d6fec70df507a242183dbde2bd7202bbaecdde))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(docs)* Remove the unmaintained book ([#793](https://github.com/n0-computer/noq/issues/793)) - ([f96c494](https://github.com/n0-computer/noq/commit/f96c4946a1976db4edf157d63f10d7c63d7c2fef))
+- *(secruity)* Ensure locked cargo files and dependabot cooldown ([#788](https://github.com/n0-computer/noq/issues/788)) - ([c334d2d](https://github.com/n0-computer/noq/commit/c334d2da218226777d61fdfd32cb0a45b2cdb7e3))
+- Run daily CI even two hours earlier ([#767](https://github.com/n0-computer/noq/issues/767)) - ([8cae43a](https://github.com/n0-computer/noq/commit/8cae43aed1377835fd03edf5bca22b88984fd0ea))
+- Run `cargo update` and adjust `deny.toml` accordingly ([#762](https://github.com/n0-computer/noq/issues/762)) - ([5cf07f4](https://github.com/n0-computer/noq/commit/5cf07f4830270ca2262e6e2f0c190dab54936c5a))
+- Auto format and wrap comments ([#744](https://github.com/n0-computer/noq/issues/744)) - ([db9bf72](https://github.com/n0-computer/noq/commit/db9bf72ac4398276d629a825bd2ce7460f9f5d70))
+- Release - ([a62dafd](https://github.com/n0-computer/noq/commit/a62dafd56ad9f90e759e0c3917176a5969871b2c))
+
+## [noq-v1.1.0](https://github.com/n0-computer/noq/compare/noq-v1.0.1..noq-v1.1.0) - 2026-07-20
+
+### ⛰️  Features
+
+- *(noq)* Introduce noq::Connection::authenticated - ([3e926fa](https://github.com/n0-computer/noq/commit/3e926fa9d40ffbc5267efbbcbcf953f3a0388860))
+- *(proto)* Allow ProtectedHeader::decode to use a generic reference - ([8f80192](https://github.com/n0-computer/noq/commit/8f8019266659691be7094420bcd210ec5f476d66))
+- *(proto)* Use path idle timeout for validation when opening a new path ([#721](https://github.com/n0-computer/noq/issues/721)) - ([b570682](https://github.com/n0-computer/noq/commit/b57068277c66fc625b9fe6a4abb331fcb81d67ee))
+- *(proto)* Make Connection::poll_timeout immutable - ([a17cb24](https://github.com/n0-computer/noq/commit/a17cb24292421347701d3a3110402f04f0aa6c3b))
+- *(quinn-udp)* Make Apple fast datapath opt-in - ([a0ec97a](https://github.com/n0-computer/noq/commit/a0ec97a50bdab237450dce97b69a63419ef0ef25))
+- *(udp)* Add IP_RECVERR / IPV6_RECVERR support (Linux/Android) - ([81582f4](https://github.com/n0-computer/noq/commit/81582f48f6f10efc5b16f589332587e24001d846))
+- *(udp)* Implement kernel receive timestamps on Linux/Android - ([b454d17](https://github.com/n0-computer/noq/commit/b454d1799f20027d3dd05edfd5080ecae181ddad))
+- Implement kernel receive timestamps on Linux/Android - ([9849790](https://github.com/n0-computer/noq/commit/9849790f028e431b3303e7d731db970f1bc73006))
+
+### 🐛 Bug Fixes
+
+- *(noq)* Handle overdue timers without polling the async timer - ([f165c03](https://github.com/n0-computer/noq/commit/f165c03e993b40f1f8a0c341226ace15de5009fc))
+- *(perf)* Suppress table output in JSON mode - ([f853e5e](https://github.com/n0-computer/noq/commit/f853e5e0826a00f4b80551986eba0ca251ae1b45))
+- *(proto)* Discard stale abandoned path packets ([#732](https://github.com/n0-computer/noq/issues/732)) - ([52a5000](https://github.com/n0-computer/noq/commit/52a500044d47ade2ebba07e0bb59c7b224104df5))
+- *(proto)* Make path_stats not require self mutably - api unchanged ([#736](https://github.com/n0-computer/noq/issues/736)) - ([54bae7f](https://github.com/n0-computer/noq/commit/54bae7f87d3e687b2627b382931364e52b2bca8e))
+- *(proto)* Congestion: avoid double-reducing CUBIC fast convergence - ([4cfbafa](https://github.com/n0-computer/noq/commit/4cfbafa4cfb0e47b8d58d80ecfabe15596a1dc8c))
+- *(proto)* Congestion: preserve excess CUBIC cwnd increment - ([6039c93](https://github.com/n0-computer/noq/commit/6039c9375b6b5701411264769152fda062bb2fc1))
+- *(proto)* Set loss detection timer on path validation failure - ([f847bb0](https://github.com/n0-computer/noq/commit/f847bb0b9470e4a6242d49644fc8409c39f341a5))
+- *(proto)* Avoid double-emitting `Draining` event, causing an active_connections underflow ([#748](https://github.com/n0-computer/noq/issues/748)) - ([883ca63](https://github.com/n0-computer/noq/commit/883ca63fa9c4bfdcab385fb107140c894438080a))
+- *(proto)* Fix coalescing loop to avoid coalescing in Initial space ([#747](https://github.com/n0-computer/noq/issues/747)) - ([0a445dd](https://github.com/n0-computer/noq/commit/0a445ddf828d3be8c973877d3053043998146f36))
+- *(proto)* Reject DATAGRAMs larger than the send buffer - ([1e8a5a9](https://github.com/n0-computer/noq/commit/1e8a5a99636ff8e6e93b39b588c2bbce229b2258))
+- *(proto)* Use binary search in ArrayRangeSet - ([ba90d78](https://github.com/n0-computer/noq/commit/ba90d786a394b1e21136293393c16b2a6e172243))
+- *(proto)* Drop Initials silently when saturated - ([f2968cf](https://github.com/n0-computer/noq/commit/f2968cf8861c09f2a8b5aa1cb6452c95bb5c15ae))
+- *(quinn)* Handle overdue timers without polling the async timer - ([76020ba](https://github.com/n0-computer/noq/commit/76020ba4abd89716e4bf6e365169d5728983cef9))
+- *(readme)* Use correct crates.io badge link in README.md ([#756](https://github.com/n0-computer/noq/issues/756)) - ([ab91554](https://github.com/n0-computer/noq/commit/ab91554446488cbf6bf5122b15bf05867c81c283))
+- *(udp)* Log sendmsg errors on debug ([#759](https://github.com/n0-computer/noq/issues/759)) - ([603c5e6](https://github.com/n0-computer/noq/commit/603c5e64cd7ac86efc55f3dc53be8dccbf466038))
+- *(unix)* Disable GSO after probing - ([8acb578](https://github.com/n0-computer/noq/commit/8acb578f10b02986050bc600e629f56f40162266))
+- *(windows)* Use `effective_segment_size` - ([ab9da17](https://github.com/n0-computer/noq/commit/ab9da17120056536e2e442891eb8547f496f445d))
+- Evaluate `max_gso_segments` for every socket on Windows - ([41bf1db](https://github.com/n0-computer/noq/commit/41bf1db60d9db95913224811280a2dd171b02e13))
+- Reuse existing socket for probing GRO/GSO support - ([ee8f946](https://github.com/n0-computer/noq/commit/ee8f9469b8b13502cbad587940cf2c36a69bdeef))
+- Remove opportunistic GRO syscall - ([04ba57c](https://github.com/n0-computer/noq/commit/04ba57c643a573b2cd9a9666a5e5cd92dad05504))
+- Resolve `sendmsg_x`/`recvmsg_x` via `dlsym` - ([e01f99e](https://github.com/n0-computer/noq/commit/e01f99e2658b1d0d7f31930ee014701cb34bc2d0))
+- Patches for Redox targets - ([ef21cf5](https://github.com/n0-computer/noq/commit/ef21cf5bcad9a69f1a3bae1447d5305a8f30189c))
+- Patches for Redox targets - ([5c05d21](https://github.com/n0-computer/noq/commit/5c05d21002096d5b824a850dae32c03f869f06b1))
+- Set loss detection timer on path validation failure - ([31f7f12](https://github.com/n0-computer/noq/commit/31f7f12f5fecc6a849e3b6053bd39bb7e7294a04))
+
+### 🚜 Refactor
+
+- *(noq)* Use let-else in drive_timer - ([ef3fce8](https://github.com/n0-computer/noq/commit/ef3fce83276e22fa57b9054b7660028d9183b3c1))
+- *(proto)* Make `state.rs` handle emitting events instead of callers ([#753](https://github.com/n0-computer/noq/issues/753)) - ([22fbed2](https://github.com/n0-computer/noq/commit/22fbed2ffa5943fada6747ce906d081258f4a02e))
+- *(quinn)* Use let-else in drive_timer - ([485f9b6](https://github.com/n0-computer/noq/commit/485f9b65fa5030748d258da00941b9a789a780ae))
+- *(quinn-udp)* Make `decode_recv` generic over `MsgHdr` - ([98aadf2](https://github.com/n0-computer/noq/commit/98aadf2b326c515fb659b26497734fb593c04ae1))
+- *(quinn-udp)* Extract `decode_socket_addr` helper - ([42de9dd](https://github.com/n0-computer/noq/commit/42de9dd2bec578bee21c9e0bf966dee01f8b229b))
+- *(quinn-udp)* Extract `ControlMetadata` helper - ([4742a70](https://github.com/n0-computer/noq/commit/4742a70e336e2d724b5900144d5fb164fbe31a18))
+- *(quinn-udp)* Split fast&slow send/recv paths - ([2964782](https://github.com/n0-computer/noq/commit/2964782b4fcc8157755ecf17e439b28f8d4e4fea))
+- *(quinn-udp)* Add `retry_if_interrupted` helper - ([52c7ad1](https://github.com/n0-computer/noq/commit/52c7ad18982e02fa112d6f401572213e08709df6))
+- *(udp)* Extract linux module - ([aa95f97](https://github.com/n0-computer/noq/commit/aa95f97927442f9d07bfb800919a37b07b731f28))
+- *(udp)* Extract apple_fast module - ([db4ae65](https://github.com/n0-computer/noq/commit/db4ae654cb364b14a72b02ef2fd16700734eef63))
+- *(udp)* Extract linux module - ([0fcc14b](https://github.com/n0-computer/noq/commit/0fcc14bc18bedf7f534cd9012ac206ac579cadf2))
+- *(udp)* Extract apple_fast module - ([2cc4e3f](https://github.com/n0-computer/noq/commit/2cc4e3f25b3358cf7dc93cd332edac42ab37eead))
+- Introduce `Transmit::effective_segment_size` - ([99abc2b](https://github.com/n0-computer/noq/commit/99abc2b3e2b95446ea0abb9b6ce9f41a2633feff))
+- Remove `gro` module - ([56bba7c](https://github.com/n0-computer/noq/commit/56bba7c0fa393a7aed8b5f99989f02e69cee72a4))
+
+### 📚 Documentation
+
+- *(noq)* Expand RecvStream::is_0rtt docs - ([497973c](https://github.com/n0-computer/noq/commit/497973c8604e3a1e4163ba4a403c443c7e301557))
+- *(noq)* Document SendStream::stopped for detecting 0-RTT rejection - ([7e2de91](https://github.com/n0-computer/noq/commit/7e2de9179e5198b37e2769f4f9fb6cbfe9c14536))
+- *(proto)* Tweak Window docstrings - ([4586890](https://github.com/n0-computer/noq/commit/4586890ef8f565da5f2239d46fd843018a426d90))
+- *(quinn)* Improve `Connection::close_reason()` documentation - ([f0905db](https://github.com/n0-computer/noq/commit/f0905db64178771a62c433c8b0b0e095dfaa8f66))
+- *(udp)* Clean up docstrings - ([1411814](https://github.com/n0-computer/noq/commit/141181495bbafd7be3678cf0485be27bf46d3aee))
+- Fix typo in EndpointStats - ([5db36fe](https://github.com/n0-computer/noq/commit/5db36fe4ee7228631f382d6dedd49f1002f6ef7d))
+- Fix book build with mdbook 0.5.2 - ([bb00530](https://github.com/n0-computer/noq/commit/bb005309e60b1d056d004dca44dee838bcaa13b8))
+- Clarify that `Event::ConnectionLost` is not emitted on local close - ([0adcd20](https://github.com/n0-computer/noq/commit/0adcd2053107e302347c4b9741159a7ff0b6c9bb))
+
+### 🎨 Styling
+
+- *(proto)* Move Window below Dedup - ([90857a8](https://github.com/n0-computer/noq/commit/90857a868a789a808273efeda0ae727299ebb41c))
+- *(udp)* Move msghdr_x and IpTosTy definitions down - ([fc6b02b](https://github.com/n0-computer/noq/commit/fc6b02ba722eee1c8c283d70e893a589860b6adf))
+- *(udp)* Move CMSG_LEN to cmsg::LEN - ([f14b1b4](https://github.com/n0-computer/noq/commit/f14b1b452124c32f9fa9a86515557075b6ac8537))
+
+### 🧪 Testing
+
+- *(noq)* Improve 0-RTT integration test - ([190ef12](https://github.com/n0-computer/noq/commit/190ef12009ffa9b9ec4fe499b24b84269d76de27))
+- *(proto)* Fix description of how ManyToMany routing works ([#726](https://github.com/n0-computer/noq/issues/726)) - ([79745ed](https://github.com/n0-computer/noq/commit/79745edeb07f4435e5ec4da3b15b341c9fcf2a81))
+- *(proto)* Implement bandwidth-limited routing ([#720](https://github.com/n0-computer/noq/issues/720)) - ([41cbdbe](https://github.com/n0-computer/noq/commit/41cbdbe26dd9f294b16c14288775d384fa40068e))
+
+### ⚙️ Miscellaneous Tasks
+
+- *(ci)* Fix docs cleanup job ([#751](https://github.com/n0-computer/noq/issues/751)) - ([d0456ce](https://github.com/n0-computer/noq/commit/d0456ce2c76bf30d5df371b8f904933d7d5df229))
+- *(deps)* Bump log from 0.4.28 to 0.4.29 - ([2b51fa7](https://github.com/n0-computer/noq/commit/2b51fa72035eb13ee4e76ba37f5987e690a16f0f))
+- *(deps)* Bump criterion from 0.7.0 to 0.8.1 - ([4de6d2c](https://github.com/n0-computer/noq/commit/4de6d2cefc4f98793b0c908f1a332989715c8b18))
+- *(deps)* Bump rcgen from 0.14.5 to 0.14.6 - ([bb359cc](https://github.com/n0-computer/noq/commit/bb359ccd7dfbc18b472bcb61e6800be6dc886264))
+- *(deps)* Bump serde_json from 1.0.145 to 1.0.146 - ([1713c04](https://github.com/n0-computer/noq/commit/1713c04012f512ae1ba2dbae6e777ebf7d980b31))
+- *(deps)* Bump serde_json from 1.0.146 to 1.0.148 - ([bb0240c](https://github.com/n0-computer/noq/commit/bb0240c376a7b5c9b69ca5cb27ad9a4562550c1d))
+- *(deps)* Bump serde_json from 1.0.148 to 1.0.149 - ([cc3cf27](https://github.com/n0-computer/noq/commit/cc3cf2702ccbd4c685227730423ca07f40b7a11c))
+- *(deps)* Bump fastbloom from 0.14.0 to 0.14.1 - ([516d28f](https://github.com/n0-computer/noq/commit/516d28f7ae696aec489ff10a3027948e9c2e73c2))
+- *(deps)* Bump url from 2.5.7 to 2.5.8 - ([26a7766](https://github.com/n0-computer/noq/commit/26a776626ecab4ec85daa7be043c89bf387d0725))
+- *(deps)* Bump socket2 from 0.6.1 to 0.6.2 - ([909fc60](https://github.com/n0-computer/noq/commit/909fc6017563b5080cd4781bcfdc42e3a63fcb48))
+- *(deps)* Bump rcgen from 0.14.6 to 0.14.7 - ([02cc41e](https://github.com/n0-computer/noq/commit/02cc41ed5a6ae202030a2e3b925daa8af22a87d1))
+- *(deps)* Bump bytes from 1.11.0 to 1.11.1 - ([3aafa80](https://github.com/n0-computer/noq/commit/3aafa8039eaa32accd539fbba5bbf05479a55b98))
+- *(deps)* Bump time from 0.3.45 to 0.3.47 - ([7ea60c1](https://github.com/n0-computer/noq/commit/7ea60c10ff58731810b7f15426865ee76ed3d7d6))
+- *(deps)* Bump criterion from 0.8.1 to 0.8.2 - ([e841ce4](https://github.com/n0-computer/noq/commit/e841ce456d1de6893a5f3ead4676ed010f53d8c5))
+- *(deps)* Bump pin-project-lite from 0.2.16 to 0.2.17 - ([ea2876b](https://github.com/n0-computer/noq/commit/ea2876b7544f8c86497d20084e35bde9193a5394))
+- *(deps)* Bump aws-lc-fips-sys from 0.13.11 to 0.13.12 - ([8635675](https://github.com/n0-computer/noq/commit/863567548c54df8c594adc76c56f401c09c6b73c))
+- *(deps)* Bump socket2 from 0.6.2 to 0.6.3 - ([c67e9d8](https://github.com/n0-computer/noq/commit/c67e9d8930c87270c37f142ffab2a8f50b21d50b))
+- *(deps)* Bump rustc-hash from 2.1.1 to 2.1.2 - ([42d531d](https://github.com/n0-computer/noq/commit/42d531d24f0f619d4634da901dba1f24aaa4f507))
+- *(deps)* Bump codecov/codecov-action from 5 to 6 - ([44c71fe](https://github.com/n0-computer/noq/commit/44c71fe7dd1f643f4af63b29b6b0af21ad1db778))
+- *(deps)* Bump android-actions/setup-android from 3 to 4 - ([ea43cf3](https://github.com/n0-computer/noq/commit/ea43cf33f6fef9b1a8e7544093c447cae811fe9c))
+- *(deps)* Bump rcgen from 0.14.7 to 0.14.8 - ([41dce31](https://github.com/n0-computer/noq/commit/41dce314263fe5d4340f44e0c23ce762ce562396))
+- *(deps)* Bump log from 0.4.29 to 0.4.30 - ([995512f](https://github.com/n0-computer/noq/commit/995512ff7843f6da9d64232435e303ab7ebf25a5))
+- *(deps)* Bump serde_json from 1.0.149 to 1.0.150 - ([b2f4d93](https://github.com/n0-computer/noq/commit/b2f4d932a21bc7b2ac1d142bd2320b1d0a222bb9))
+- *(deps)* Bump log from 0.4.30 to 0.4.31 - ([89d9eaa](https://github.com/n0-computer/noq/commit/89d9eaacc3664ce8a7236f8b1659c571198319c7))
+- *(deps)* Bump socket2 from 0.6.3 to 0.6.4 - ([63d7512](https://github.com/n0-computer/noq/commit/63d75122a2f8cc47fb1c11d6485e72958a059409))
+- *(deps)* Bump codecov/codecov-action from 6 to 7 - ([81c0363](https://github.com/n0-computer/noq/commit/81c0363fac2fc5d5631970040b036279ec110efd))
+- *(deps)* Bump libfuzzer-sys from 0.4.12 to 0.4.13 - ([00b4b74](https://github.com/n0-computer/noq/commit/00b4b7493fe70d777c32df86a8889895bb439c90))
+- *(deps)* Bump log from 0.4.31 to 0.4.32 - ([1b17cc7](https://github.com/n0-computer/noq/commit/1b17cc79631f67c8849c9badc991c5985020f047))
+- *(deps)* Bump log from 0.4.32 to 0.4.33 - ([5e4bb6c](https://github.com/n0-computer/noq/commit/5e4bb6cef54b29f2e15b21070090440ddffc56d7))
+- *(deps)* Bump getrandom from 0.4.1 to 0.4.3 - ([92cd707](https://github.com/n0-computer/noq/commit/92cd707c96646e739f3021175171e328f35faf91))
+- *(noq-udp)* Apply suggestion from @mxinden - ([9a95dbd](https://github.com/n0-computer/noq/commit/9a95dbd5cdd25fe6e66f04948be1dc054b98b04e))
+- *(noq-udp)* Remove orphaned apple_fast/linux modules - ([9573207](https://github.com/n0-computer/noq/commit/9573207b66aa108bcf0e892dd461867f7b536523))
+- *(proto)* Apply suggestions from clippy 1.96 - ([ccfad4d](https://github.com/n0-computer/noq/commit/ccfad4d195080206d59d30ad307164ba5d1887c8))
+- *(proto)* Demote error! log to debug! log ([#741](https://github.com/n0-computer/noq/issues/741)) - ([bbfd024](https://github.com/n0-computer/noq/commit/bbfd02472c745a230ad715be75790d228347dc3f))
+- *(quinn-udp)* Use consts from libc - ([e57e974](https://github.com/n0-computer/noq/commit/e57e97427dd2e709bb621026d097c641c7c7ada1))
+- Fix `unnecessary_unwrap` clippy - ([6be1919](https://github.com/n0-computer/noq/commit/6be19194ae6131117c0ed226e759cd63a69afc66))
+- Fix workflow syntax - ([7cbb05f](https://github.com/n0-computer/noq/commit/7cbb05f92cd5d6b995475fe3f74a8f3e857dc70e))
+- Make cids_exhausted overflow-safe on 32-bit - ([e96c279](https://github.com/n0-computer/noq/commit/e96c27943767ede70bb958107a9e64b7827896b0))
+- Cancel in progress workflows on force pushes - ([345336e](https://github.com/n0-computer/noq/commit/345336e738d8de528b380043e038f3907bd7bf2d))
+- Update relevant release branches - ([737e837](https://github.com/n0-computer/noq/commit/737e837f413f8cf86bd8f66a609df9dc16084799))
+- Drop async-io feature from coverage builds - ([d51b17a](https://github.com/n0-computer/noq/commit/d51b17a29bd0d310bb4bd90307b9cfa841ac9cbb))
+- `quinn-udp@0.6.1` - ([38c036a](https://github.com/n0-computer/noq/commit/38c036ad39aaa421b0cc2c51c6d708f225c425ab))
+- Bump rcgen from 0.14.7 to 0.14.8 - ([a604254](https://github.com/n0-computer/noq/commit/a6042549b464513091a68b499aa4d16141b9e533))
+- Bump log to 0.4.30 - ([51d7043](https://github.com/n0-computer/noq/commit/51d70431df2d20eee3d66df9ac701cd7d11594b1))
+- Bump serde_json to 1.0.150 - ([ab43c64](https://github.com/n0-computer/noq/commit/ab43c64cea134d7f156a3bbd01555c6d3b78e85d))
+- Bump log to 0.4.31 - ([5b65b30](https://github.com/n0-computer/noq/commit/5b65b30afd3817ae325c55d1ba047ac7c4a76216))
+- Bump socket2 to 0.6.4 - ([d3ad06c](https://github.com/n0-computer/noq/commit/d3ad06c0f144c834b2de61824bf89138d5fc31a5))
+- Avoid double-reducing CUBIC fast convergence - ([3c43d45](https://github.com/n0-computer/noq/commit/3c43d45bdf8859185dabbadb21ccb995464f5826))
+- Clean up docstrings - ([0d3c3be](https://github.com/n0-computer/noq/commit/0d3c3be358a36728305a62db4d0677804d611279))
+- Record quinn integration up to 3ca0ff137 ([#739](https://github.com/n0-computer/noq/issues/739)) - ([a2b5572](https://github.com/n0-computer/noq/commit/a2b5572dce2eeef6c86d964871888ef646534031))
+- Update for rust 1.97 ([#745](https://github.com/n0-computer/noq/issues/745)) - ([21eea63](https://github.com/n0-computer/noq/commit/21eea63fbce3ea20d1eff49abcfa15c246f3fb82))
+- Improve semver checks for stable releases ([#734](https://github.com/n0-computer/noq/issues/734)) - ([9663986](https://github.com/n0-computer/noq/commit/966398681f861861714fed52fecf1c4467fc968f))
+- Add more guidance on llm use ([#752](https://github.com/n0-computer/noq/issues/752)) - ([b6b47f1](https://github.com/n0-computer/noq/commit/b6b47f148d63cf27f36eaf3700e032ad8dfb7c52))
+- Run daily CI jobs 2 hours earlier ([#758](https://github.com/n0-computer/noq/issues/758)) - ([403ce63](https://github.com/n0-computer/noq/commit/403ce6307363a3d0d6a7b4722873d434822e248f))
+- Warn for unused_qualifications - ([34530a8](https://github.com/n0-computer/noq/commit/34530a823811e6f8100fbf716fcfa790cbbf8dad))
+- Bump codecov/codecov-action from 5 to 7 - ([a2db989](https://github.com/n0-computer/noq/commit/a2db989f82de2344f660865776085f5fdb7f7b9d))
+- Bump libfuzzer-sys to 0.4.13 - ([2e010a7](https://github.com/n0-computer/noq/commit/2e010a72a1539527a8508dc82e941ac2edd914f9))
+- Fix codecov tests - ([b41c030](https://github.com/n0-computer/noq/commit/b41c03090f4108080dfdc0b358fbb2051181fadf))
+- Improve `CONTRIBUTING.md` ([#761](https://github.com/n0-computer/noq/issues/761)) - ([193b807](https://github.com/n0-computer/noq/commit/193b8079571ce56f6ad65cd6710a9aeb54fe23a3))
+- Remove version number from noq dependency in the `docs/book` - ([14853b4](https://github.com/n0-computer/noq/commit/14853b4d29acd319108a706319ae89c21af58d06))
+- Update `proto` and `udp` dependency versions in `noq`. - ([474d034](https://github.com/n0-computer/noq/commit/474d0349498243464f1b41f526a4693c3dcc7612))
+- Release - ([92a164e](https://github.com/n0-computer/noq/commit/92a164ec475243eaa37304e3aecbb7c98f8df967))
+
+### Connection
+
+- Make poll_timeout immutable - ([cb6ac60](https://github.com/n0-computer/noq/commit/cb6ac60c864c79a3b6bd908fcae04bde503c515d))
+
+### Congestion
+
+- Preserve excess CUBIC cwnd increment - ([bd0c3bf](https://github.com/n0-computer/noq/commit/bd0c3bfea5451448e2c2162287ba537553ddc0a2))
+
+### Deps
+
+- Bump anyhow version to avoid unsoundness ([#731](https://github.com/n0-computer/noq/issues/731)) - ([424652d](https://github.com/n0-computer/noq/commit/424652d6a9d9f97dc81483eb9df1295fd099b89c))
+
+### Fuzz
+
+- Add fuzzing target for parsing transport parameters - ([57b9d0a](https://github.com/n0-computer/noq/commit/57b9d0abf33cf59e0cbd787ca79e2687807c7c85))
+
+### Proto
+
+- Use new constructor where possible - ([98e2c26](https://github.com/n0-computer/noq/commit/98e2c26325be65dffaf366c4cf5fff05cf62c09f))
+- Drop unused From impl - ([c5ab01a](https://github.com/n0-computer/noq/commit/c5ab01a75e996b9ba649ec20c9d7a2a4e6faa5d1))
+- Avoid unwrapping varint decoding during parameters parsing - ([655a8ad](https://github.com/n0-computer/noq/commit/655a8ad094e4fad463c90c4666c62db7de56384b))
+- Send STREAMS_BLOCKED when stream limit is hit   ([#2579](https://github.com/n0-computer/noq/issues/2579)) - ([eff5572](https://github.com/n0-computer/noq/commit/eff55728936615479edeb32df3847372fab55c32))
+- Move Window below Dedup - ([1e77dc0](https://github.com/n0-computer/noq/commit/1e77dc0eb7ed67f23fd6477f40feb5799961004f))
+- Tweak Window docstrings - ([5751078](https://github.com/n0-computer/noq/commit/5751078a9dff1ec1048e6c5a6c605ad7924f16e3))
+
+### Qlog
+
+- Emit RTT values in milliseconds - ([c9b40f1](https://github.com/n0-computer/noq/commit/c9b40f1096a3301d699a0118359f5b176dde38d1))
+
+### Quinn
+
+- Import more types - ([4e3711f](https://github.com/n0-computer/noq/commit/4e3711f65acb220fd60f3bc83d6961d9ff0ce840))
+- Remove indirection in connection initialization - ([67fcd79](https://github.com/n0-computer/noq/commit/67fcd79020e0d80387c79279cada3eec7a22458b))
+- Re-export InvalidCid from quinn-proto - ([e58b3df](https://github.com/n0-computer/noq/commit/e58b3df9d6da7b6528c984d77bc934f0facabe58))
+- Make Endpoint::server dual-stack V6 by default - ([b8e4d3b](https://github.com/n0-computer/noq/commit/b8e4d3b9acf205c5c3304fe901ac40d80408e199))
+- Fix ref count logic for ConnectionRef and EndpointRef - ([37625fe](https://github.com/n0-computer/noq/commit/37625fe2d8104466ba8dd6743bab88daa65b1ed1))
+
+### Quinn-proto
+
+- Drop Initials silently when saturated - ([d4fc3ef](https://github.com/n0-computer/noq/commit/d4fc3efd5e18e6f58bb75f1c4793c89b0d3f1003))
+
+### Quinn-udp
+
+- Make ECN best-effort on Windows (Wine/Proton) - ([e5b30f5](https://github.com/n0-computer/noq/commit/e5b30f51341c323ca3fbaa4006912b105efc1018))
+
+### Udp
+
+- Avoid rebinding argument - ([bb446eb](https://github.com/n0-computer/noq/commit/bb446ebb4afb91e4bd617c5c241c3e63f35f05b4))
+- Move LinuxError down - ([d9ddb81](https://github.com/n0-computer/noq/commit/d9ddb81103fb5f9be389393e7c7da4845e69fcd2))
+- Move msghdr_x and IpTosTy definitions down - ([4b354e2](https://github.com/n0-computer/noq/commit/4b354e22af8aea5a3353b78c3944fd410bbb0f61))
+- Move CMSG_LEN to cmsg::LEN - ([3ca0ff1](https://github.com/n0-computer/noq/commit/3ca0ff137eed3ec8b3e5a6bced10a03515b56c36))
+- Extract linux module - ([35ba3c4](https://github.com/n0-computer/noq/commit/35ba3c45112bafa8b2f3963444f57fa58b10bcee))
+- Extract apple_fast module - ([517028f](https://github.com/n0-computer/noq/commit/517028f4bde8f59aee5516c83f68a34616af2dd8))
+- LinuxError style tweaks - ([5999e14](https://github.com/n0-computer/noq/commit/5999e14cb23b1c84162ff626a6111fb22abb8ca0))
+- Fix clippy suggestions for Windows code - ([bd017d2](https://github.com/n0-computer/noq/commit/bd017d2ba8208c30fa1e135d279ebac7db43f570))
+
+## [noq-v1.0.1](https://github.com/n0-computer/noq/compare/noq-v1.0.0..noq-v1.0.1) - 2026-06-29
 
 ### 🐛 Bug Fixes
 
@@ -24,6 +472,7 @@ All notable changes to noq will be documented in this file.
 ### ⚙️ Miscellaneous Tasks
 
 - *(ci)* Enable merge queue trigger for patchay tests - ([854eebd](https://github.com/n0-computer/noq/commit/854eebd809037eccd535793c1235ade3ffe3eabb))
+- Release - ([340e9c7](https://github.com/n0-computer/noq/commit/340e9c7da0d60eda6f5c7ffa7a36d20ed8d793fd))
 
 ## [noq-v1.0.0](https://github.com/n0-computer/noq/compare/noq-v1.0.0-rc.1..noq-v1.0.0) - 2026-06-15
 
@@ -442,9 +891,15 @@ All notable changes to noq will be documented in this file.
 - *(proto)* Improve PTO calculations on shutdown ([#269](https://github.com/n0-computer/noq/issues/269)) - ([4dcb3a7](https://github.com/n0-computer/noq/commit/4dcb3a7f05d1b3eb5441334ed301fed316fd79aa))
 - *(quinn)* Expose per path ping method - ([6861f4f](https://github.com/n0-computer/noq/commit/6861f4f0b2d4b28db5a6d44cbd3d3708cf1725d7))
 - *(quinn)* Expose per path ping method ([#290](https://github.com/n0-computer/noq/issues/290)) - ([200a68a](https://github.com/n0-computer/noq/commit/200a68a0d92a6a3d6392ba229429bee7c0eb5b44))
+- *(quinn-proto)* Validate paths_blocked and path_cids_blocked frames - ([1ccc1dc](https://github.com/n0-computer/noq/commit/1ccc1dc4f859a8aface21b1adb6439b0d658f6b0))
+- *(quinn-proto)* Handle receiving of path availability frames ([#77](https://github.com/n0-computer/noq/issues/77)) - ([63d254b](https://github.com/n0-computer/noq/commit/63d254b996108cb50b11e30665ac9ce19b6cb747))
 - *(quinn-proto)* Use RTT from path challenges, implement path challenge resending ([#178](https://github.com/n0-computer/noq/issues/178)) - ([1fdbf69](https://github.com/n0-computer/noq/commit/1fdbf6912e03379f5a78bd7db602eecd54a10c65))
 - *(quinn-proto)* Retry client sent probes when the failures might be spurious ([#271](https://github.com/n0-computer/noq/issues/271)) - ([c8f5510](https://github.com/n0-computer/noq/commit/c8f55101b5b90eb01c0d54c9f6f2f12f338caeef))
 - *(test)* Set `dst_ip` for incoming datagrams in `TestEndpoint` ([#248](https://github.com/n0-computer/noq/issues/248)) - ([ad4c99f](https://github.com/n0-computer/noq/commit/ad4c99f126c9e0de3f331cf1eb645d1d305e2b5b))
+- Initial setup for high level open path api ([#81](https://github.com/n0-computer/noq/issues/81)) - ([e9e94af](https://github.com/n0-computer/noq/commit/e9e94af1a96c1075666c0cb5a11566777fea309d))
+- Merge iroh-0.11.x ([#109](https://github.com/n0-computer/noq/issues/109)) - ([e052000](https://github.com/n0-computer/noq/commit/e05200036bfb3c68bf51b3122ebe6471c4002fff))
+- Add `upgrade` function for weak connection handle - ([0d929df](https://github.com/n0-computer/noq/commit/0d929df5f69ddc660c8ce81e9c348af7972862db))
+- Add `upgrade` function for weak connection handle ([#110](https://github.com/n0-computer/noq/issues/110)) - ([70e2887](https://github.com/n0-computer/noq/commit/70e28875923db76f8dfbf4f058e682d56e6daea1))
 - Update multipath to latest released quinn (b2b930a) ([#128](https://github.com/n0-computer/noq/issues/128)) - ([81734b9](https://github.com/n0-computer/noq/commit/81734b917552e719ed4c2f9bd01e77b7999e041c))
 - Add `Connection::on_close` to get notified on close without keeping the connection alive ([#153](https://github.com/n0-computer/noq/issues/153)) - ([19817fc](https://github.com/n0-computer/noq/commit/19817fcc9b9f9a14473e2724262218aa59e42c69))
 - Add n0's version of quic nat hole punching ([#177](https://github.com/n0-computer/noq/issues/177)) - ([fc187cb](https://github.com/n0-computer/noq/commit/fc187cb1511e3905f8823ebe898cd101f4ce1d5e))
@@ -457,6 +912,7 @@ All notable changes to noq will be documented in this file.
 
 ### 🐛 Bug Fixes
 
+- *(ci)* Delete repo level project tracking ([#72](https://github.com/n0-computer/noq/issues/72)) - ([12218f9](https://github.com/n0-computer/noq/commit/12218f93dbfe52dbde4b2b2526f285a2c4acc121))
 - *(ci)* Daily mac os job ([#229](https://github.com/n0-computer/noq/issues/229)) - ([11a024b](https://github.com/n0-computer/noq/commit/11a024ba733c8eb00a5cb09b61a649127b52463d))
 - *(ci)* Windows deps - ([eb59f64](https://github.com/n0-computer/noq/commit/eb59f64ae57331968a1f506d78887c337484a048))
 - *(ci)* Windows deps ([#267](https://github.com/n0-computer/noq/issues/267)) - ([d1a6b5a](https://github.com/n0-computer/noq/commit/d1a6b5a3d174b4bf56e9cb7a5026ba0097f70c3a))
@@ -484,9 +940,12 @@ All notable changes to noq will be documented in this file.
 - *(proto)* Send the close frame on the available path ([#274](https://github.com/n0-computer/noq/issues/274)) - ([9d73ec4](https://github.com/n0-computer/noq/commit/9d73ec4a9476132cb0d38b09e63e2ceb85670b5c))
 - *(proto)* Actually use per path default configs - ([6dbfb68](https://github.com/n0-computer/noq/commit/6dbfb684e5a85e2900185debff579aaa8c5b23a8))
 - *(proto)* Actually use per path default configs ([#286](https://github.com/n0-computer/noq/issues/286)) - ([e8953c6](https://github.com/n0-computer/noq/commit/e8953c6f285cef31bb8cef2902eb2f7d7d8ae8ca))
+- *(quinn-proto)* Improve per path logic in poll_transmit - ([e8a83c4](https://github.com/n0-computer/noq/commit/e8a83c4e6c79ba019b74fcbbf7e77b93ef4f1033))
+- *(quinn-proto)* Correctly associate ACKs to paths ([#79](https://github.com/n0-computer/noq/issues/79)) - ([339b6cf](https://github.com/n0-computer/noq/commit/339b6cf9045d4e2198ff8c9eacfb99e2246e8362))
 - *(quinn-proto)* Set the hole punching round - ([56294fe](https://github.com/n0-computer/noq/commit/56294fe70799adf81b4144c11662e3c943723782))
 - *(quinn-proto)* Prevent O(N^2) behaviour when sending a lot of small values in SendBuffer ([#247](https://github.com/n0-computer/noq/issues/247)) - ([ad47fc6](https://github.com/n0-computer/noq/commit/ad47fc662163f8bb58b4552e4b2db9aeac923041))
 - *(udp/unix)* Don't panic on unknown address family - ([c1c5686](https://github.com/n0-computer/noq/commit/c1c56861cff978bcedddc4c4cd953eca1d1ef5b2))
+- Errors from merging - ([c5b5567](https://github.com/n0-computer/noq/commit/c5b556736cf8e5297b3d52eb58144318ca490dd6))
 - Key update on the first packet of a new PathId ([#165](https://github.com/n0-computer/noq/issues/165)) - ([34eee26](https://github.com/n0-computer/noq/commit/34eee26fc7fbc9ccb140380c0219ee387e70328d))
 - Reset tail-loss probes when discarding a space ([#171](https://github.com/n0-computer/noq/issues/171)) - ([3b3a5e8](https://github.com/n0-computer/noq/commit/3b3a5e8ec6f68cf8242b182f1ae58a6d65aa9449))
 - Accept or reject incoming frames based on `self.local_max_path_id` instead of `Connection::max_path_id` ([#183](https://github.com/n0-computer/noq/issues/183)) - ([5bd31b7](https://github.com/n0-computer/noq/commit/5bd31b72f83170c4c93bee8b0f667da521a2c1eb))
@@ -519,6 +978,7 @@ All notable changes to noq will be documented in this file.
 - *(quinn-proto)* Create an encodable type for non encodable frames ([#294](https://github.com/n0-computer/noq/issues/294)) - ([226ff0d](https://github.com/n0-computer/noq/commit/226ff0de42ebdbfd78c965046149e1c6e51b6048))
 - *(quinn-proto)* Use enum-assoc instead of manual macro for frametype - ([bacde87](https://github.com/n0-computer/noq/commit/bacde87c7195ec1a2428500cde16810371d55b01))
 - *(quinn-proto)* Use enum-assoc instead of manual macro for FrameType ([#298](https://github.com/n0-computer/noq/issues/298)) - ([7ce0396](https://github.com/n0-computer/noq/commit/7ce0396198789ff7b66b5d71bfc12fbd162589df))
+- Improve path ack handling - ([4fad7bb](https://github.com/n0-computer/noq/commit/4fad7bb7cffdbdace8848499e780322aaf6c3d6c))
 - Split path stats from connection stats - ([edb72f9](https://github.com/n0-computer/noq/commit/edb72f9e7ca6c606472836d4e7d4c2dfdf0bdd00))
 - Split path stats from connection stats ([#168](https://github.com/n0-computer/noq/issues/168)) - ([dced59e](https://github.com/n0-computer/noq/commit/dced59ee0ae406fa4445136c33c598448e0e738f))
 - Use constants for error codes - ([61c87ab](https://github.com/n0-computer/noq/commit/61c87aba64021f314d6252fc9a687a253c70a04e))
@@ -578,6 +1038,9 @@ All notable changes to noq will be documented in this file.
 - *(deps)* Bump hex-literal from 1.0.0 to 1.1.0 - ([7fc33f4](https://github.com/n0-computer/noq/commit/7fc33f4143f1084e9839f858177fc9cb7720a084))
 - *(deps)* Bump bytes from 1.10.1 to 1.11.0 - ([ac22065](https://github.com/n0-computer/noq/commit/ac22065c2943e5578d191179d908ffcb0afa1b6e))
 - *(deps)* Bump actions/checkout from 5 to 6 - ([d2cdd65](https://github.com/n0-computer/noq/commit/d2cdd65ca44208f4820ff612f72578b8461efe7e))
+- Add project tracking ([#24](https://github.com/n0-computer/noq/issues/24)) - ([fd9f5c1](https://github.com/n0-computer/noq/commit/fd9f5c10244caf14d1e49d610849c38e3756513a))
+- Fixup - ([1bc4f51](https://github.com/n0-computer/noq/commit/1bc4f5176a2e2e8823390d5419f08d95042214d0))
+- Remove individual repo project tracking ([#34](https://github.com/n0-computer/noq/issues/34)) - ([d579a38](https://github.com/n0-computer/noq/commit/d579a38fab6b8a00f3925e966b02787486047676))
 - Unused var - ([c232f40](https://github.com/n0-computer/noq/commit/c232f40b993d09ab48ee0d4833119925ea594e73))
 - Only consider a path available if it has CIDs ([#173](https://github.com/n0-computer/noq/issues/173)) - ([6dcadf2](https://github.com/n0-computer/noq/commit/6dcadf2867a55d4b3b7425689f5ab4d20100a2c0))
 - Fix wasm builds ([#186](https://github.com/n0-computer/noq/issues/186)) - ([7854c50](https://github.com/n0-computer/noq/commit/7854c50e0ea22cd3a6592315b13fc189a4358a23))
@@ -599,6 +1062,13 @@ All notable changes to noq will be documented in this file.
 
 - Use the local max path ID instead of `Connection::max_path_id` in receive paths - ([b0e69b5](https://github.com/n0-computer/noq/commit/b0e69b534bb600ea3c0e2a27662aab950b2dc172))
 
+### WIP
+
+- Issue per-path CIDs and keep track of them - ([882fdf2](https://github.com/n0-computer/noq/commit/882fdf2370cd88d0f44ab080e20bbf5d44dade45))
+- Issue per-path CIDs and keep track of them ([#47](https://github.com/n0-computer/noq/issues/47)) - ([1e3b7e8](https://github.com/n0-computer/noq/commit/1e3b7e8e59515505d12f0a888861b6bd6a99709b))
+- Send CIDs for new paths correctly, if requested - ([ecd92e8](https://github.com/n0-computer/noq/commit/ecd92e8c613b4ee3354f6294909e6a6ca9662a2e))
+- Send on multiple paths - ([d056825](https://github.com/n0-computer/noq/commit/d056825cd10e7f4303481a4daa88b584b29e85f0))
+
 ### Deps
 
 - Switch to criterion for benching ([#262](https://github.com/n0-computer/noq/issues/262)) - ([65c66d5](https://github.com/n0-computer/noq/commit/65c66d5929a1ab39b780dcdadff03d54c26c6fa7))
@@ -613,15 +1083,15 @@ All notable changes to noq will be documented in this file.
 - Simplify cfg guards for runtime-smol - ([1ffd9cd](https://github.com/n0-computer/noq/commit/1ffd9cd83fef6970c34d26320bfd790f8b34b062))
 - Statically hide default_runtime() if unavailable - ([f90254a](https://github.com/n0-computer/noq/commit/f90254a4107d3cb600b83ca2e536ecba5023d051))
 
+### Wip
+
+- Allow server migrations - ([bc86957](https://github.com/n0-computer/noq/commit/bc86957aa4ccb72fad70e75a6ce9fc8198f09afc))
+
 ## [quinn-udp-0.5.14](https://github.com/n0-computer/noq/compare/quinn-udp-0.5.13..quinn-udp-0.5.14) - 2025-08-27
 
 ### ⛰️  Features
 
 - Add `Connection::set_send_window()` - ([8fb2a07](https://github.com/n0-computer/noq/commit/8fb2a07e199dc7681da2f0bbe27dc5d3a099fd2b))
-
-### 🐛 Bug Fixes
-
-- Errors from merging - ([c5b5567](https://github.com/n0-computer/noq/commit/c5b556736cf8e5297b3d52eb58144318ca490dd6))
 
 ### 📚 Documentation
 
@@ -659,7 +1129,6 @@ All notable changes to noq will be documented in this file.
 - *(deps)* Bump url from 2.5.4 to 2.5.7 - ([d50768f](https://github.com/n0-computer/noq/commit/d50768f085141b788dac4fd9092962695520ae0a))
 - *(deps)* Bump actions/setup-java from 4 to 5 - ([476f769](https://github.com/n0-computer/noq/commit/476f7690e7cc679bb694f40fef59c74c5b88dbd1))
 - *(deps)* Bump serde_json from 1.0.142 to 1.0.143 - ([1b4d576](https://github.com/n0-computer/noq/commit/1b4d576a62360685929ad4a0ec9c63c108ce27c1))
-- Remove individual repo project tracking ([#34](https://github.com/n0-computer/noq/issues/34)) - ([d579a38](https://github.com/n0-computer/noq/commit/d579a38fab6b8a00f3925e966b02787486047676))
 - Add test cases for `set_send_window` - ([f6baf26](https://github.com/n0-computer/noq/commit/f6baf26aae3fa154120a019fc63b4d9c3c0ea3de))
 
 ### Bench
@@ -678,33 +1147,16 @@ All notable changes to noq will be documented in this file.
 - Fix NewConnectionId size bound - ([446cd72](https://github.com/n0-computer/noq/commit/446cd72e38b079ccd0c867138044e073e87ca03c))
 - Inline StepRng implementation from rand - ([926e78d](https://github.com/n0-computer/noq/commit/926e78dfb68e41c7e378d37fbe02a2d615308247))
 
-### Wip
-
-- Allow server migrations - ([bc86957](https://github.com/n0-computer/noq/commit/bc86957aa4ccb72fad70e75a6ce9fc8198f09afc))
-
 ## [quinn-udp-0.5.13](https://github.com/n0-computer/noq/compare/quinn-proto-0.11.12..quinn-udp-0.5.13) - 2025-06-18
 
 ### ⛰️  Features
 
-- *(quinn-proto)* Validate paths_blocked and path_cids_blocked frames - ([1ccc1dc](https://github.com/n0-computer/noq/commit/1ccc1dc4f859a8aface21b1adb6439b0d658f6b0))
-- *(quinn-proto)* Handle receiving of path availability frames ([#77](https://github.com/n0-computer/noq/issues/77)) - ([63d254b](https://github.com/n0-computer/noq/commit/63d254b996108cb50b11e30665ac9ce19b6cb747))
 - Make the future returned from SendStream::stopped 'static - ([f1fe183](https://github.com/n0-computer/noq/commit/f1fe1832a7badcefd828f130753b6dec181020a2))
-- Initial setup for high level open path api ([#81](https://github.com/n0-computer/noq/issues/81)) - ([e9e94af](https://github.com/n0-computer/noq/commit/e9e94af1a96c1075666c0cb5a11566777fea309d))
-- Merge iroh-0.11.x ([#109](https://github.com/n0-computer/noq/issues/109)) - ([e052000](https://github.com/n0-computer/noq/commit/e05200036bfb3c68bf51b3122ebe6471c4002fff))
-- Add `upgrade` function for weak connection handle - ([0d929df](https://github.com/n0-computer/noq/commit/0d929df5f69ddc660c8ce81e9c348af7972862db))
-- Add `upgrade` function for weak connection handle ([#110](https://github.com/n0-computer/noq/issues/110)) - ([70e2887](https://github.com/n0-computer/noq/commit/70e28875923db76f8dfbf4f058e682d56e6daea1))
-
-### 🐛 Bug Fixes
-
-- *(ci)* Delete repo level project tracking ([#72](https://github.com/n0-computer/noq/issues/72)) - ([12218f9](https://github.com/n0-computer/noq/commit/12218f93dbfe52dbde4b2b2526f285a2c4acc121))
-- *(quinn-proto)* Improve per path logic in poll_transmit - ([e8a83c4](https://github.com/n0-computer/noq/commit/e8a83c4e6c79ba019b74fcbbf7e77b93ef4f1033))
-- *(quinn-proto)* Correctly associate ACKs to paths ([#79](https://github.com/n0-computer/noq/issues/79)) - ([339b6cf](https://github.com/n0-computer/noq/commit/339b6cf9045d4e2198ff8c9eacfb99e2246e8362))
 
 ### 🚜 Refactor
 
 - *(quinn)* Remove some usage of execute_poll - ([4f8a0f1](https://github.com/n0-computer/noq/commit/4f8a0f13cf7931ef9be573af5089c7a4a49387ae))
 - *(quinn)* Configure out `async_io::UdpSocket` when unused - ([e8dc5a2](https://github.com/n0-computer/noq/commit/e8dc5a2eda57163bfbaba52ba57bf5b7a0027e22))
-- Improve path ack handling - ([4fad7bb](https://github.com/n0-computer/noq/commit/4fad7bb7cffdbdace8848499e780322aaf6c3d6c))
 
 ### ⚙️ Miscellaneous Tasks
 
@@ -716,7 +1168,6 @@ All notable changes to noq will be documented in this file.
 - *(udp)* Increase patch version to v0.5.13 - ([113fa61](https://github.com/n0-computer/noq/commit/113fa61de3fb4ff1c3622e53f530bd8d84d0a3bf))
 - Remove explicit write future structs - ([bce3284](https://github.com/n0-computer/noq/commit/bce32845dcb0a466a4e0e1b01c2a9cdf0bc5bf54))
 - Suppress large AcceptError clippy warning - ([c8ca79c](https://github.com/n0-computer/noq/commit/c8ca79c9c318e6a27e573e3b301193eff1c5463a))
-- Fixup - ([1bc4f51](https://github.com/n0-computer/noq/commit/1bc4f5176a2e2e8823390d5419f08d95042214d0))
 
 ### Proto
 
@@ -786,10 +1237,6 @@ All notable changes to noq will be documented in this file.
 - Run macOS tests conditionally on runner OS - ([107dd92](https://github.com/n0-computer/noq/commit/107dd923759419d5eaacde5323338b0b77310f20))
 - Run `quinn-udp` fast-data-path tests - ([3f94660](https://github.com/n0-computer/noq/commit/3f9466020cff6f846550fdfc9c1d923fc53c29ca))
 
-### WIP
-
-- Send on multiple paths - ([d056825](https://github.com/n0-computer/noq/commit/d056825cd10e7f4303481a4daa88b584b29e85f0))
-
 ### Book
 
 - Fix example code - ([eec45e6](https://github.com/n0-computer/noq/commit/eec45e6b7629f76605966c7018eb37991b829976))
@@ -858,12 +1305,6 @@ All notable changes to noq will be documented in this file.
 - Run quinn-udp tests with fast-apple-datapath - ([3c3d460](https://github.com/n0-computer/noq/commit/3c3d46037884b0bf2b7d64653f88681381489eea))
 - Powerset --clean-per-run - ([d5e63d8](https://github.com/n0-computer/noq/commit/d5e63d8c2869af9f5e8af7492b42696cab55848f))
 - Change how tokens are encrypted - ([b237cd7](https://github.com/n0-computer/noq/commit/b237cd766e808e17f893ddf573b6a08a655d98c2))
-
-### WIP
-
-- Issue per-path CIDs and keep track of them - ([882fdf2](https://github.com/n0-computer/noq/commit/882fdf2370cd88d0f44ab080e20bbf5d44dade45))
-- Issue per-path CIDs and keep track of them ([#47](https://github.com/n0-computer/noq/issues/47)) - ([1e3b7e8](https://github.com/n0-computer/noq/commit/1e3b7e8e59515505d12f0a888861b6bd6a99709b))
-- Send CIDs for new paths correctly, if requested - ([ecd92e8](https://github.com/n0-computer/noq/commit/ecd92e8c613b4ee3354f6294909e6a6ca9662a2e))
 
 ### Proto
 
@@ -1020,7 +1461,7 @@ All notable changes to noq will be documented in this file.
 - Fix missing re-exports - ([eebccff](https://github.com/n0-computer/noq/commit/eebccff309cb342c2faac3ea875ca81734685821))
 - Bump version to 0.11.6 - ([66546dd](https://github.com/n0-computer/noq/commit/66546ddd5aee10672e31bb166e57891a13863171))
 
-## [quinn-udp-0.5.7](https://github.com/n0-computer/noq/compare/quinn-udp-0.5.6..quinn-udp-0.5.7) - 2024-11-05
+## [quinn-udp-0.5.7](https://github.com/n0-computer/noq/compare/iroh-quinn-proto-0.12.0..quinn-udp-0.5.7) - 2024-11-05
 
 ### ⚙️ Miscellaneous Tasks
 
@@ -1030,7 +1471,19 @@ All notable changes to noq will be documented in this file.
 
 - Increase crate patch version to v0.5.7 - ([a0bcb35](https://github.com/n0-computer/noq/commit/a0bcb35334686d6af2c23c27d9885e9750f91376))
 
-## [quinn-udp-0.5.6](https://github.com/n0-computer/noq/compare/iroh-quinn-proto-0.12.0..quinn-udp-0.5.6) - 2024-10-28
+## [iroh-quinn-proto-0.12.0](https://github.com/n0-computer/noq/compare/iroh-quinn-udp-0.5.5..iroh-quinn-proto-0.12.0) - 2024-11-04
+
+### ⚙️ Miscellaneous Tasks
+
+- Release 0.12.0 quinn and quinn-proto - ([4332156](https://github.com/n0-computer/noq/commit/43321560144932baebcb575796c36968951fc6d4))
+
+## [iroh-quinn-udp-0.5.5](https://github.com/n0-computer/noq/compare/quinn-udp-0.5.6..iroh-quinn-udp-0.5.5) - 2024-11-04
+
+### ⛰️  Features
+
+- QUIC Address discovery extension ([#12](https://github.com/n0-computer/noq/issues/12)) - ([94e970d](https://github.com/n0-computer/noq/commit/94e970d4d64cd0add28fbfd7f333922adc8f7b8b))
+
+## [quinn-udp-0.5.6](https://github.com/n0-computer/noq/compare/quinn-udp-0.5.5..quinn-udp-0.5.6) - 2024-10-28
 
 ### #2008
 
@@ -1056,7 +1509,6 @@ All notable changes to noq will be documented in this file.
 
 - *(quinn-udp)* Increase crate patch version to v0.5.6 - ([e7ae563](https://github.com/n0-computer/noq/commit/e7ae56300a2782fa7b8a87821432d4cdce19791a))
 - *(workflows/features)* Only test FIPS features on Ubuntu - ([459322b](https://github.com/n0-computer/noq/commit/459322b1800f7ae5612a6b4b890c5cd1b6a499bf))
-- Add project tracking ([#24](https://github.com/n0-computer/noq/issues/24)) - ([fd9f5c1](https://github.com/n0-computer/noq/commit/fd9f5c10244caf14d1e49d610849c38e3756513a))
 - Check coverage on multiple platforms - ([19a5e9d](https://github.com/n0-computer/noq/commit/19a5e9dfd0594971856c45b62b365738ab1adf22))
 - Replace IP strings with address types - ([15a4dce](https://github.com/n0-computer/noq/commit/15a4dcef42bf10c84535ec7e8331db9e97918856))
 - Test-run benchmarks - ([c7a8758](https://github.com/n0-computer/noq/commit/c7a8758ab9639412b36fc43455ff1288526a58cd))
@@ -1083,18 +1535,6 @@ All notable changes to noq will be documented in this file.
 ### Quinn
 
 - Export endpoint::EndpointStats - ([43a9d76](https://github.com/n0-computer/noq/commit/43a9d768bedfd81bf87ca25ff11c7a3b091c4956))
-
-## [iroh-quinn-proto-0.12.0](https://github.com/n0-computer/noq/compare/iroh-quinn-udp-0.5.5..iroh-quinn-proto-0.12.0) - 2024-11-04
-
-### ⚙️ Miscellaneous Tasks
-
-- Release 0.12.0 quinn and quinn-proto - ([4332156](https://github.com/n0-computer/noq/commit/43321560144932baebcb575796c36968951fc6d4))
-
-## [iroh-quinn-udp-0.5.5](https://github.com/n0-computer/noq/compare/quinn-udp-0.5.5..iroh-quinn-udp-0.5.5) - 2024-11-04
-
-### ⛰️  Features
-
-- QUIC Address discovery extension ([#12](https://github.com/n0-computer/noq/issues/12)) - ([94e970d](https://github.com/n0-computer/noq/commit/94e970d4d64cd0add28fbfd7f333922adc8f7b8b))
 
 ## [quinn-udp-0.5.5](https://github.com/n0-computer/noq/compare/quinn-proto-0.11.8..quinn-udp-0.5.5) - 2024-09-03
 
@@ -2067,7 +2507,7 @@ All notable changes to noq will be documented in this file.
 - Use err_derive for public errors - ([dafe685](https://github.com/n0-computer/noq/commit/dafe6859955f6bde63127dc23589756076c1f73d))
 - Fix default values for settings - ([ba2eff5](https://github.com/n0-computer/noq/commit/ba2eff5fe923c66809d92f3d6f5e6500b31c6591))
 
-## [0.2.0](https://github.com/n0-computer/noq/compare/pre-quicr-quinn..0.2.0) - 2019-01-21
+## [0.2.0](https://github.com/n0-computer/noq/compare/0.1.0..0.2.0) - 2019-01-21
 
 ### Clippy
 
@@ -2075,12 +2515,6 @@ All notable changes to noq will be documented in this file.
 - :single_match - ([538154b](https://github.com/n0-computer/noq/commit/538154bc6d86f3338cb50f2b13c64bc50e3091e5))
 - :collapsible_if - ([208a162](https://github.com/n0-computer/noq/commit/208a1622bccb85dd415a917b6cf8f1825dfdee40))
 - :range_plus_one - ([c16c213](https://github.com/n0-computer/noq/commit/c16c2136c0deb235d29ccd2a1e6cb47e9e4f1b77))
-
-## [pre-quicr-quinn](https://github.com/n0-computer/noq/compare/0.1.0..pre-quicr-quinn) - 2018-07-29
-
-### ConnectionState
-
-- :decode_key() can now be private - ([92e8c4d](https://github.com/n0-computer/noq/commit/92e8c4d06d9c6d7412e33ca754c5a1cab4998284))
 
 ## [pre-quinn-quicr](https://github.com/n0-computer/noq/compare/pre-quicr-quinn..pre-quinn-quicr) - 2018-07-29
 
@@ -2200,5 +2634,11 @@ All notable changes to noq will be documented in this file.
 ### Transport_parameters
 
 - :Error: Fail - ([a69dd0b](https://github.com/n0-computer/noq/commit/a69dd0bd0193f2b8ea2580422e509fb34c72daa7))
+
+## [pre-quicr-quinn] - 2018-07-29
+
+### ConnectionState
+
+- :decode_key() can now be private - ([92e8c4d](https://github.com/n0-computer/noq/commit/92e8c4d06d9c6d7412e33ca754c5a1cab4998284))
 
 

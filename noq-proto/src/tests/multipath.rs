@@ -1,26 +1,26 @@
 //! Tests for multipath
 
-use std::net::SocketAddr;
-use std::num::NonZeroU32;
-use std::sync::Arc;
-use std::time::Duration;
+use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
+use core::{net::SocketAddr, num::NonZeroU32, time::Duration};
+use std::dbg;
 
 use assert_matches::assert_matches;
 use testresult::TestResult;
 use tracing::info;
 
+use crate::connection::timer::{PathTimer, Timer};
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
     LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
     ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
-    ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent, TransportErrorCode,
-    n0_nat_traversal,
+    ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
+    TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
-    ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
+    ConnPair, Inbound, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
     server_config, subscribe,
 };
 
@@ -52,7 +52,7 @@ fn non_zero_length_cids() {
             0
         }
 
-        fn cid_lifetime(&self) -> Option<std::time::Duration> {
+        fn cid_lifetime(&self) -> Option<Duration> {
             None
         }
     }
@@ -76,7 +76,7 @@ fn non_zero_length_cids() {
         .expect_err("server did not raise error for connection");
     match accept_err {
         crate::ConnectionError::TransportError(error) => {
-            assert_eq!(error.code, crate::TransportErrorCode::PROTOCOL_VIOLATION);
+            assert_eq!(error.code, TransportErrorCode::PROTOCOL_VIOLATION);
         }
         _ => panic!("Not a TransportError"),
     }
@@ -142,7 +142,7 @@ fn path_close_last_path() {
 #[test]
 fn cid_issued_multipath() {
     let _guard = subscribe();
-    const ACTIVE_CID_LIMIT: u64 = crate::cid_queue::CidQueue::LEN as _;
+    const ACTIVE_CID_LIMIT: u64 = CidQueue::LEN as _;
     let mut pair = ConnPair::builder().enable_multipath().connect();
 
     let client_stats = pair.stats(Client);
@@ -374,12 +374,12 @@ fn open_path() -> TestResult {
     pair.drive();
     assert_matches!(
         pair.poll(Client),
-        Some(Event::Path(crate::PathEvent::Established { id  })) if id == path_id
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
     );
 
     assert_matches!(
         pair.poll(Server),
-        Some(Event::Path(crate::PathEvent::Established { id  })) if id == path_id
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
     );
     Ok(())
 }
@@ -402,13 +402,57 @@ fn open_path_key_update() -> TestResult {
     pair.drive();
     assert_matches!(
         pair.poll(Client),
-        Some(Event::Path(crate::PathEvent::Established { id  })) if id == path_id
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
     );
 
     assert_matches!(
         pair.poll(Server),
-        Some(Event::Path(crate::PathEvent::Established { id  })) if id == path_id
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
     );
+    Ok(())
+}
+
+/// Packet numbers are per path, so an old-key packet still in flight on one path can carry a
+/// higher number than the first new-key packet on another. It must be decrypted with the previous
+/// keys, not taken for a further key update and dropped.
+#[test]
+fn key_update_keeps_late_old_key_packets_on_another_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    // Number path 0's packets well past where the new path starts.
+    for _ in 0..20 {
+        pair.ping_path(Client, PathId::ZERO)?;
+        pair.drive();
+    }
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == path_id
+    );
+
+    // An old-key packet on path 0, held back behind a new-key packet on the new path.
+    pair.ping_path(Client, PathId::ZERO)?;
+    let now = pair.time;
+    pair.client.drive(now);
+    pair.client.delay_outbound();
+    pair.force_key_update(Client);
+    pair.ping_path(Client, path_id)?;
+    pair.client.drive(now);
+    pair.client.finish_delay();
+    pair.drive();
+
+    assert_eq!(
+        pair.path_stats(Client, PathId::ZERO).unwrap().lost_packets,
+        0
+    );
+    assert_eq!(pair.path_stats(Client, path_id).unwrap().lost_packets, 0);
     Ok(())
 }
 
@@ -418,65 +462,230 @@ fn open_path_key_update() -> TestResult {
 #[test]
 fn open_path_validation_fails_server_side() -> TestResult {
     let _guard = subscribe();
-    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        // server_addr_two can send to client_addr_two, but the reverse is broken.
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 0)],
+        ),
+    );
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
+    let mut pair = builder.connect();
 
-    let different_addr = FourTuple {
-        remote: SocketAddr::new([9, 8, 7, 6].into(), 5),
-        local_ip: None,
+    // Open a path from ::1:2 to ::2:2. Client datagrams will arrive from ::1:2 which is not
+    // allowed so they will be dropped.
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: Some(client_addr_two.ip()),
     };
-    assert_ne!(different_addr.remote, Pair::SERVER_ADDR);
-    assert_ne!(different_addr.remote, Pair::CLIENT_ADDR);
-    let path_id = pair.open_path(Client, different_addr, PathStatus::Available)?;
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
 
-    // block the server from receiving anything
-    while pair.blackhole_step(true, false) {}
+    info!("client opens path, drive to just before idle");
+    pair.drive();
+
+    info!("manual keep-alive of PathId::ZERO");
+    pair.ping_path(Client, PathId::ZERO)?;
+    // Sent here, before the clock moves: `drive_until_timer` advances time before it
+    // drives, so a queued keep-alive would otherwise go out at the deadline itself.
+    pair.drive();
+
+    info!("advancing time to past client path {path_id} idle");
+    pair.drive_until_timer(Client, Timer::PerPath(path_id, PathTimer::PathIdle));
+    // Deliver the abandonment to the server: the timer fires while driving the client, and
+    // the loop drives the server before that packet arrives. Without this step the
+    // `poll(Server)` check below would pass simply because the server never heard about it.
+    pair.drive();
+
+    // The client gave up first and timed out.
     assert_matches!(
         pair.poll(Client),
-        Some(Event::Path(crate::PathEvent::Abandoned { id, reason: PathAbandonReason::ValidationFailed  })) if id == path_id
+        Some(Event::Path(PathEvent::Abandoned { id, reason: PathAbandonReason::TimedOut  }))
+            if id == path_id
     );
-
-    assert!(pair.poll(Server).is_none());
+    // The server sees a closed path being abandoned, never emits this to the application.
+    assert_matches!(pair.poll(Server), None);
     Ok(())
 }
 
-/// Client starts opening a path but the client fails to validate the path
+/// client starts opening a path but the client fails to validate the path
 ///
 /// The server should receive an event close the path
 #[test]
 fn open_path_validation_fails_client_side() -> TestResult {
     let _guard = subscribe();
-    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut builder = ConnPair::builder().enable_multipath().with_routes(
+        // client_addr_two can send to server_addr_two, but the reverse is broken.
+        ManyToManyRouting::from_routes(
+            [(Pair::CLIENT_ADDR, 0), (client_addr_two, 0)],
+            [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+        ),
+    );
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(30)));
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(30)));
+    let mut pair = builder.connect();
 
-    // make sure the new path cannot be validated using the existing path
-    let new_addr = SocketAddr::new([9, 8, 7, 6].into(), 5);
-    assert_ne!(new_addr, Pair::SERVER_ADDR);
-    assert_ne!(new_addr, Pair::CLIENT_ADDR);
-    pair.routes.as_basic_mut().client_addr = new_addr;
-
+    // Open a path from ::1:2 to ::2:2. Client datagrams can be routed. Server datagrams
+    // will arrive at ::1:2 from ::2:2, but only ::2:1 is allowed to send to ::1:2, so
+    // server datagrams will be dropped.
     let network_path = FourTuple {
-        remote: pair.routes.public_server_addr(),
+        remote: server_addr_two,
         local_ip: None,
     };
     let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
 
-    // Make sure the client's path open makes it through to the server and is processed.
-    pair.drive_client();
-    pair.drive_server();
+    info!("client opens path, drive to just before idle");
+    pair.drive();
 
-    info!("dropping client inbound queue");
-    pair.client.inbound.clear();
+    info!("manual keep-alive of PathId::ZERO");
+    pair.ping_path(Client, PathId::ZERO)?;
 
-    // Sever the connection and run it to idle.
-    // This makes sure that
-    // - path validation can't succeed because path responses don't make it through and
-    // - the server needs to decide to close the path on its own, because path abandons
-    //   don't make it through.
-    while pair.blackhole_step(true, true) {}
+    info!("drive past new path idle");
+    pair.drive();
 
+    // The client gave up first and timed out.
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Abandoned { id, reason: PathAbandonReason::TimedOut  }))
+            if id == path_id
+    );
+    // Server would also fail to validate, but the client already abandoned.
     assert_matches!(
         pair.poll(Server),
-        Some(Event::Path(PathEvent::Abandoned { id, reason: PathAbandonReason::ValidationFailed  }))
-            if id == path_id
+        Some(Event::Path(PathEvent::Abandoned {
+            id,
+            reason: PathAbandonReason::RemoteAbandoned { .. }
+        }))
+        if id == path_id
+    );
+    Ok(())
+}
+
+/// A path opened while the peer is unreachable validates once the peer is reachable again.
+///
+/// Every packet is lost for 25 s, so the client sends more PATH_CHALLENGEs than the initial
+/// congestion window holds (10 of 1200 bytes). The lost ones must leave the bytes in flight, or
+/// the client sends no further challenge. The new path uses an address that no validated path
+/// uses, so the client has to validate it.
+#[test]
+fn path_open_validates_after_outage() -> TestResult {
+    let _guard = subscribe();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut builder =
+        ConnPair::builder()
+            .enable_multipath()
+            .with_routes(ManyToManyRouting::from_routes(
+                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+            ));
+    // Path 0 sees no traffic during the outage, nothing may idle out.
+    builder.server_transport_cfg.max_idle_timeout = None;
+    builder.client_transport_cfg.max_idle_timeout = None;
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(None);
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(None);
+    // The keep-alive PING of the new path waits for the path to validate, and leaves with the
+    // next PATH_CHALLENGE in a packet that congestion control limits.
+    builder
+        .client_transport_cfg
+        .default_path_keep_alive_interval(Some(Duration::from_secs(1)));
+    let mut pair = builder.connect();
+
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: None,
+    };
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+
+    let outage_end = pair.time + Duration::from_secs(25);
+    let mut steps = 0;
+    while pair.time < outage_end {
+        assert!(
+            pair.blackhole_step(true, true),
+            "the connection went idle during the outage"
+        );
+        steps += 1;
+        assert!(steps < 10_000, "the outage did not end");
+    }
+    let sent = pair
+        .path_stats(Client, path_id)
+        .unwrap()
+        .frame_tx
+        .path_challenge;
+    assert!(sent >= 10, "only {sent} challenges were sent in the outage");
+    assert!(pair.path_stats(Server, path_id).is_none());
+
+    // The next challenge goes out within 1 PATH_CHALLENGE interval (2 s at most) of the end of
+    // the outage, and its response takes 1 round trip.
+    let deadline = pair.time + Duration::from_secs(6);
+    let mut established = false;
+    while !established && pair.time < deadline {
+        pair.step();
+        while let Some(event) = pair.poll(Client) {
+            established |=
+                matches!(event, Event::Path(PathEvent::Established { id }) if id == path_id);
+        }
+    }
+    assert!(
+        established,
+        "the path was not established within 6 s after the outage"
+    );
+    Ok(())
+}
+
+/// The client arms the PTO of a path that it has not validated.
+///
+/// The PATH_CHALLENGE of the path is ack-eliciting data in flight. If the PTO is never armed, the
+/// probes that RFC 9002 section 6.2 asks for are never sent. Only a server is limited by the
+/// anti-amplification budget (RFC 9000 section 8.1).
+#[test]
+fn path_open_unvalidated_arms_pto() -> TestResult {
+    let _guard = subscribe();
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let builder =
+        ConnPair::builder()
+            .enable_multipath()
+            .with_routes(ManyToManyRouting::from_routes(
+                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+            ));
+    let mut pair = builder.connect();
+
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: None,
+    };
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive_client();
+    assert_eq!(
+        pair.path_stats(Client, path_id)
+            .unwrap()
+            .frame_tx
+            .path_challenge,
+        1
+    );
+    assert!(
+        pair.conn(Client)
+            .timer_pending(Timer::PerPath(path_id, PathTimer::LossDetection))
+            .is_some(),
+        "the PTO of the unvalidated path is not armed"
     );
     Ok(())
 }
@@ -754,7 +963,7 @@ fn per_path_observed_address() -> TestResult {
 
     let mut found_first = false;
     let mut found_second = false;
-    let post_connect_events = std::iter::from_fn(|| pair.poll(Client));
+    let post_connect_events = core::iter::from_fn(|| pair.poll(Client));
     for event in client_events.into_iter().chain(post_connect_events) {
         if let Event::Path(PathEvent::ObservedAddr { id, addr }) = event {
             if id == PathId::ZERO && addr == first_addr {
@@ -775,6 +984,7 @@ fn mtud_on_two_paths() -> TestResult {
     let _guard = subscribe();
 
     let mut builder = ConnPair::builder()
+        .enable_mtud()
         .with_mtu(1200) // Start with a small MTU
         .enable_multipath();
     builder.server_transport_cfg.max_idle_timeout = None;
@@ -795,11 +1005,11 @@ fn mtud_on_two_paths() -> TestResult {
     // Ensure the path opened correctly.
     assert_matches!(
         pair.poll(Client),
-        Some(Event::Path(crate::PathEvent::Established { id  })) if id == path_id
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
     );
     assert_matches!(
         pair.poll(Server),
-        Some(Event::Path(crate::PathEvent::Established { id  })) if id == path_id
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
     );
 
     // MTU should be 1200 for both paths.
@@ -1236,6 +1446,372 @@ fn path_scheduling_path_status() -> TestResult {
     assert!((stats_path0_t1.udp_tx.datagrams - stats_path0_t0.udp_tx.datagrams) == 0);
     assert!((stats_path1_t1.udp_tx.datagrams - stats_path1_t0.udp_tx.datagrams) > 0);
 
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_overrides_backup_status() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+
+    let ordinary = pair.streams(Client).open(Dir::Uni).unwrap();
+    let pinned = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, pinned)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+
+    // Send separately so each path's STREAM counter identifies the stream it carried.
+    for (stream, expected_path, other_path) in
+        [(ordinary, available, backup), (pinned, backup, available)]
+    {
+        let expected_before = pair
+            .path_stats(Client, expected_path)
+            .unwrap()
+            .frame_tx
+            .stream;
+        let other_before = pair.path_stats(Client, other_path).unwrap().frame_tx.stream;
+
+        const MSG: &[u8] = b"stream affinity";
+        pair.send_stream(Client, stream).write(MSG)?;
+        pair.send_stream(Client, stream).finish()?;
+        pair.drive();
+
+        assert_eq!(
+            pair.path_stats(Client, expected_path)
+                .unwrap()
+                .frame_tx
+                .stream,
+            expected_before + 1,
+            "stream {stream} should use path {expected_path}"
+        );
+        assert_eq!(
+            pair.path_stats(Client, other_path).unwrap().frame_tx.stream,
+            other_before,
+            "stream {stream} should not use path {other_path}"
+        );
+        assert_eq!(pair.conn(Client).path_status(backup)?, PathStatus::Backup);
+
+        assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true)?;
+        assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_selects_second_available_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    assert!(second > first);
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == second
+    );
+
+    // First establish the default choice, then override it for another stream.
+    for (affinity, expected_path, other_path) in [
+        (StreamAffinity::Any, first, second),
+        (StreamAffinity::Sticky(second), second, first),
+    ] {
+        let expected_before = pair
+            .path_stats(Client, expected_path)
+            .unwrap()
+            .frame_tx
+            .stream;
+        let other_before = pair.path_stats(Client, other_path).unwrap().frame_tx.stream;
+
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, stream).set_affinity(affinity)?;
+        const MSG: &[u8] = b"choose the second available path";
+        pair.send_stream(Client, stream).write(MSG)?;
+        pair.send_stream(Client, stream).finish()?;
+        pair.drive();
+
+        assert_eq!(
+            pair.path_stats(Client, expected_path)
+                .unwrap()
+                .frame_tx
+                .stream,
+            expected_before + 1,
+            "stream {stream} should use path {expected_path}"
+        );
+        assert_eq!(
+            pair.path_stats(Client, other_path).unwrap().frame_tx.stream,
+            other_before,
+            "stream {stream} should not use path {other_path}"
+        );
+        for path in [first, second] {
+            assert_eq!(pair.conn(Client).path_status(path)?, PathStatus::Available);
+        }
+
+        assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true)?;
+        assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == MSG);
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_block_and_resume() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    // A blocked high-priority stream must not prevent an ordinary stream from sending.
+    let blocked = pair.streams(Client).open(Dir::Uni).unwrap();
+    let ordinary = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, blocked).set_priority(1)?;
+    pair.send_stream(Client, blocked)
+        .set_affinity(StreamAffinity::Block)?;
+    pair.send_stream(Client, blocked).write(b"blocked")?;
+    pair.send_stream(Client, blocked).finish()?;
+    pair.send_stream(Client, ordinary).write(b"ordinary")?;
+    pair.send_stream(Client, ordinary).finish()?;
+
+    let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
+    let backup_before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+    pair.drive();
+    assert_eq!(
+        pair.path_stats(Client, first).unwrap().frame_tx.stream,
+        first_before + 1
+    );
+    assert_eq!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream,
+        backup_before
+    );
+    {
+        let mut recv = pair.recv_stream(Server, ordinary);
+        let mut chunks = recv.read(true)?;
+        assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"ordinary"[..]);
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
+
+    // No new write is needed to resume the buffered data and FIN on the backup path.
+    pair.send_stream(Client, blocked)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+    pair.drive();
+    assert_eq!(
+        pair.path_stats(Client, first).unwrap().frame_tx.stream,
+        first_before + 1
+    );
+    assert_eq!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream,
+        backup_before + 1
+    );
+    let mut recv = pair.recv_stream(Server, blocked);
+    let mut chunks = recv.read(true)?;
+    assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"blocked"[..]);
+    assert_matches!(chunks.next(usize::MAX), Ok(None));
+    let _ = chunks.finalize();
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_persists_across_packets() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+
+    let available = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let backup = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id })) if id == backup
+    );
+
+    // Too large for one packet, so the stream is requeued after each packet it fills.
+    // The backup path cannot send unpinned data, so a requeue that drops the affinity would
+    // move the remaining data to the available path.
+    let pinned = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, pinned)
+        .set_affinity(StreamAffinity::Sticky(backup))?;
+
+    let available_before = pair.path_stats(Client, available).unwrap().frame_tx.stream;
+    let backup_before = pair.path_stats(Client, backup).unwrap().frame_tx.stream;
+
+    const MSG: &[u8] = &[42u8; 10_000];
+    assert_eq!(pair.send_stream(Client, pinned).write(MSG)?, MSG.len());
+    pair.send_stream(Client, pinned).finish()?;
+    pair.drive();
+
+    assert_eq!(
+        pair.path_stats(Client, available).unwrap().frame_tx.stream,
+        available_before,
+        "stream {pinned} should not use path {available}"
+    );
+    assert!(
+        pair.path_stats(Client, backup).unwrap().frame_tx.stream > backup_before + 1,
+        "stream {pinned} should need more than one packet on path {backup}"
+    );
+
+    // sanity check that the data transferred
+    assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(pinned));
+    let mut recv = pair.recv_stream(Server, pinned);
+    let mut chunks = recv.read(true)?;
+    let mut received = Vec::new();
+    while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+        received.extend_from_slice(&chunk.bytes);
+    }
+    let _ = chunks.finalize();
+    assert_eq!(received, MSG);
+
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_moves_buffered_data() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    let affinities = [
+        StreamAffinity::Any,
+        StreamAffinity::Sticky(first),
+        StreamAffinity::Sticky(second),
+        StreamAffinity::Block,
+    ];
+    for old in affinities {
+        for new in affinities {
+            let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+            pair.send_stream(Client, stream).set_affinity(old)?;
+            pair.send_stream(Client, stream).write(b"move me")?;
+            pair.send_stream(Client, stream).finish()?;
+            pair.send_stream(Client, stream).set_affinity(new)?;
+
+            let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
+            let second_before = pair.path_stats(Client, second).unwrap().frame_tx.stream;
+            pair.drive();
+            if new == StreamAffinity::Block {
+                assert_eq!(
+                    pair.path_stats(Client, first).unwrap().frame_tx.stream,
+                    first_before
+                );
+                assert_eq!(
+                    pair.path_stats(Client, second).unwrap().frame_tx.stream,
+                    second_before
+                );
+                pair.send_stream(Client, stream)
+                    .set_affinity(StreamAffinity::Any)?;
+                pair.drive();
+            }
+
+            let use_second = new == StreamAffinity::Sticky(second);
+            assert_eq!(
+                pair.path_stats(Client, first).unwrap().frame_tx.stream,
+                first_before + u64::from(!use_second)
+            );
+            assert_eq!(
+                pair.path_stats(Client, second).unwrap().frame_tx.stream,
+                second_before + u64::from(use_second)
+            );
+            assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+            let mut recv = pair.recv_stream(Server, stream);
+            let mut chunks = recv.read(true)?;
+            assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == b"move me"[..]);
+            assert_matches!(chunks.next(usize::MAX), Ok(None));
+            let _ = chunks.finalize();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stream_affinity_retransmit_on_new_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let first = PathId::ZERO;
+    let server_addr = pair.routes.public_server_addr();
+    let second = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+
+    // Exercise both data retransmission and a FIN-only retransmission.
+    for msg in [&b"retransmitted"[..], &b""[..]] {
+        let stream = pair.streams(Client).open(Dir::Uni).unwrap();
+        pair.send_stream(Client, stream)
+            .set_affinity(StreamAffinity::Sticky(first))?;
+        if !msg.is_empty() {
+            pair.send_stream(Client, stream).write(msg)?;
+        }
+        pair.send_stream(Client, stream).finish()?;
+        let first_before = pair.path_stats(Client, first).unwrap().frame_tx.stream;
+        let second_before = pair.path_stats(Client, second).unwrap().frame_tx.stream;
+        pair.drive_client();
+        assert_eq!(
+            pair.path_stats(Client, first).unwrap().frame_tx.stream,
+            first_before + 1
+        );
+        pair.server.inbound.clear();
+
+        pair.send_stream(Client, stream)
+            .set_affinity(StreamAffinity::Sticky(second))?;
+        pair.drive();
+        assert_eq!(
+            pair.path_stats(Client, first).unwrap().frame_tx.stream,
+            first_before + 1
+        );
+        assert!(pair.path_stats(Client, second).unwrap().frame_tx.stream > second_before);
+        assert_eq!(pair.streams(Server).accept(Dir::Uni), Some(stream));
+        let mut recv = pair.recv_stream(Server, stream);
+        let mut chunks = recv.read(true)?;
+        if !msg.is_empty() {
+            assert_matches!(chunks.next(usize::MAX), Ok(Some(chunk)) if chunk.bytes == msg);
+        }
+        assert_matches!(chunks.next(usize::MAX), Ok(None));
+        let _ = chunks.finalize();
+    }
     Ok(())
 }
 
@@ -1766,6 +2342,80 @@ fn path_recovers_after_silent_gap_via_keepalive() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn late_ack_does_not_extend_path_idle_timeout() {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder()
+        .with_latency(Duration::from_millis(1))
+        .enable_multipath();
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(25)));
+    let mut pair = builder.connect();
+
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.ping(Server);
+    pair.drive();
+    let rtt = pair.conn(Server).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+
+    let idle = pair
+        .conn(Server)
+        .timer_pending(Timer::PerPath(PathId::ZERO, PathTimer::PathIdle))
+        .unwrap();
+    assert!(
+        idle - pair.time <= Duration::from_secs(60),
+        "path idle timer in {:?}",
+        idle - pair.time
+    );
+}
+
+#[test]
+fn late_packet_does_not_arm_the_idle_timer_of_an_abandoned_path() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
+    let mut pair = builder.connect();
+
+    let second_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let path_id = pair.open_path(Client, second_path, PathStatus::Available)?;
+    pair.drive();
+    let idle = Timer::PerPath(path_id, PathTimer::PathIdle);
+    assert!(pair.conn(Client).timer_pending(idle).is_some());
+
+    // A packet of the server is on the way when the client abandons the path.
+    pair.ping_path(Server, path_id)?;
+    pair.drive_server();
+    pair.close_path(Client, path_id, 0u8.into())?;
+    assert_eq!(pair.conn(Client).timer_pending(idle), None);
+    let received = pair.stats(Client).udp_rx.datagrams;
+    pair.time += Duration::from_millis(10);
+    pair.drive_client();
+    assert!(
+        pair.stats(Client).udp_rx.datagrams > received,
+        "the late packet arrived"
+    );
+    assert_eq!(
+        pair.conn(Client).timer_pending(idle),
+        None,
+        "the late packet armed the idle timer"
+    );
+
+    // PathDrained still removes the path.
+    pair.drive();
+    assert!(
+        core::iter::from_fn(|| pair.poll(Client)).any(|event| matches!(
+            event,
+            Event::Path(PathEvent::Discarded { id, .. }) if id == path_id
+        )),
+        "the path is discarded"
+    );
+    assert_eq!(pair.conn(Client).timer_pending(idle), None);
+    Ok(())
+}
+
 /// Tests NAT traversal manages to open a 2nd path.
 #[test]
 fn test_simple_nat_traveral_opens_path() -> TestResult {
@@ -1773,7 +2423,7 @@ fn test_simple_nat_traveral_opens_path() -> TestResult {
     let mut pair = ConnPair::builder()
         .enable_multipath()
         .enable_nat_traversal()
-        .with_routes(SimpleFirewallRouting::new().into())
+        .with_routes(SimpleFirewallRouting::new())
         .connect();
 
     info!("adding addrs");
@@ -1877,7 +2527,7 @@ fn test_hard_nat_client_opens_path() -> TestResult {
     let mut pair = ConnPair::builder()
         .enable_multipath()
         .enable_nat_traversal()
-        .with_routes(routing.into())
+        .with_routes(routing)
         .connect();
 
     info!("adding addrs");
@@ -1927,7 +2577,7 @@ fn test_hard_nat_server_opens_path() -> TestResult {
     let mut pair = ConnPair::builder()
         .enable_multipath()
         .enable_nat_traversal()
-        .with_routes(routing.into())
+        .with_routes(routing)
         .connect();
 
     info!("adding addrs");
@@ -1972,8 +2622,7 @@ fn test_peer_may_probe() -> TestResult {
     let builder = ConnPair::builder()
         .enable_multipath()
         .enable_nat_traversal()
-        .disable_mtud_discovery()
-        .with_routes(SimpleFirewallRouting::new().into());
+        .with_routes(SimpleFirewallRouting::new());
     let server_cfg = ServerConfig {
         transport: Arc::new(builder.server_transport_cfg.clone()),
         migration: false,
@@ -2010,113 +2659,75 @@ fn test_peer_may_probe() -> TestResult {
 }
 
 #[test]
-fn on_path_challenge_lost_backoff() {
+fn path_open_challenge_lost() -> TestResult {
     let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
 
-    let mut pair = ConnPair::default();
+    info!("opening path");
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    let first_challenge = pair.time;
+    pair.drive_client();
 
-    // We use two helpers so we can "skip over" unrelated stopping points from `next_wakeup`
+    // Drop the 1st PATH_CHALLENGE
+    let client_stats = pair.path_stats(Client, path_id).unwrap();
+    assert_eq!(client_stats.frame_tx.path_challenge, 1);
+    assert!(pair.path_stats(Server, path_id).is_none());
+    info!("dropping client's packet");
+    pair.server.inbound.clear();
 
-    /// Attempts to drive the client until it has sent the expected amount of path challenges.
-    ///
-    /// Tries for a maximum of 10 iterations. Panics if that fails.
-    fn drive_client_until_challenge_sent(pair: &mut ConnPair, expected_path_challenges_sent: u64) {
-        for _ in 0..10 {
-            pair.drive_client();
-            if pair.stats(Client).frame_tx.path_challenge == expected_path_challenges_sent {
-                return;
-            }
-            pair.time = pair
-                .client
-                .next_wakeup()
-                .expect("couldn't drive client forward");
-            info!("advancing to {:?} for client", pair.time - pair.epoch);
-        }
-        panic!(
-            "client never sent PATH_CHALLENGE #{}, actual: {}",
-            expected_path_challenges_sent,
-            pair.stats(Client).frame_tx.path_challenge
-        );
-    }
+    // Drop the 2nd PATH_CHALLENGE
+    pair.time = pair
+        .client
+        .next_wakeup()
+        .expect("couldn't drive client forward");
+    info!("advancing to {:?} for client", pair.time - pair.epoch);
+    let second_challenge = pair.time;
+    pair.drive_client();
+    let client_stats = pair.path_stats(Client, path_id).unwrap();
+    assert_eq!(client_stats.frame_tx.path_challenge, 2);
+    assert!(pair.path_stats(Server, path_id).is_none());
+    info!("dropping client's packet");
+    pair.server.inbound.clear();
 
-    /// Attempts to drive the server until it has received the expected amount of path challenges.
-    ///
-    /// Tries for a maximum of 10 iterations. Panics if that fails.
-    fn drive_server_until_challenge_received(
-        pair: &mut ConnPair,
-        expected_path_challenges_received: u64,
-    ) {
-        for _ in 0..10 {
-            // attempt to drive the server until it receives the PATH_CHALLENGE and sends a PATH_RESPONSE
-            pair.time = pair
-                .server
-                .next_wakeup()
-                .expect("couldn't drive server forward");
-            info!("advancing to {:?} for server", pair.time - pair.epoch);
-            pair.drive_server();
-            if pair.stats(Server).frame_rx.path_challenge == expected_path_challenges_received
-                && pair.stats(Server).frame_tx.path_response == expected_path_challenges_received
-            {
-                return;
-            }
-        }
-        panic!(
-            "server never received PATH_CHALLENGE #{}, actual: {}",
-            expected_path_challenges_received,
-            pair.stats(Server).frame_rx.path_challenge
-        );
-    }
+    // Send the 3rd PATH_CHALLENGE
+    pair.time = pair
+        .client
+        .next_wakeup()
+        .expect("couldn't drive client forward");
+    info!("advancing to {:?} for client", pair.time - pair.epoch);
+    let third_challenge = pair.time;
+    pair.drive_client();
+    let client_stats = pair.path_stats(Client, path_id).unwrap();
+    assert_eq!(client_stats.frame_tx.path_challenge, 3);
+    assert!(pair.path_stats(Server, path_id).is_none());
 
-    pair.conn_mut(Client).trigger_path_validation();
+    let first_delay = second_challenge - first_challenge;
+    let second_delay = third_challenge - second_challenge;
+    assert!(
+        first_delay < second_delay,
+        "delays must monotonically increase"
+    );
 
-    // Kickstart the process once to get a reference point for the last_challenge_sent
-    drive_client_until_challenge_sent(&mut pair, 1);
-    let mut last_challenge_send = pair.time;
-    let mut last_duration = Duration::ZERO;
-
-    const MAX_DURATION: Duration = Duration::from_secs(2); // equivalent to MAX_PTO_INTERVAL
-    const MAX_ITERS: u64 = MAX_DURATION.as_millis().ilog2() as u64 + 2;
-
-    for i in 1..=MAX_ITERS {
-        drive_server_until_challenge_received(&mut pair, i);
-        pair.client.inbound.clear(); // we drop the client-inbound PATH_RESPONSE
-        info!("dropped client inbound");
-
-        drive_client_until_challenge_sent(&mut pair, i + 1);
-        let time = pair.time.duration_since(last_challenge_send);
-        info!(?time, ?last_duration, "time since last PATH_CHALLENGE send");
-        assert!(
-            time >= last_duration,
-            "duration between PATH_CHALLENGE sends must be monotonically increasing (backing off)"
-        );
-        assert!(
-            time <= MAX_DURATION,
-            "duration between PATH_CHALLENGE sends must be bound to a maximum of 2s"
-        );
-        if i == MAX_ITERS {
-            assert_eq!(time, MAX_DURATION);
-        }
-        last_duration = time;
-        last_challenge_send = pair.time;
-    }
-
-    // Now we stop dropping the client inbound once and the backoff should return back to normal:
-
-    drive_server_until_challenge_received(&mut pair, MAX_ITERS + 1);
-    pair.drive(); // Ensure the client fully processes the PATH_RESPONSE this time.
-    info!("client should have processed PATH_RESPONSE");
-
-    // The next time challenges are sent, the backoff should be reset.
-
-    pair.conn_mut(Client).trigger_path_validation();
-    drive_client_until_challenge_sent(&mut pair, MAX_ITERS + 2);
-    last_challenge_send = pair.time;
-    drive_server_until_challenge_received(&mut pair, MAX_ITERS + 2);
-    pair.client.inbound.clear(); // we drop the client-inbound PATH_RESPONSE
-    info!("dropped client inbound");
-    drive_client_until_challenge_sent(&mut pair, MAX_ITERS + 3);
-    let duration = pair.time.duration_since(last_challenge_send);
-    assert_eq!(duration, Duration::from_millis(1));
+    // Open path, drive to completion
+    pair.drive_server();
+    let server_stats = pair.path_stats(Server, path_id).unwrap();
+    assert_eq!(server_stats.frame_rx.path_challenge, 1);
+    pair.advance_time();
+    pair.drive();
+    assert_matches!(
+        pair.poll(Client),
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
+    );
+    assert_matches!(
+        pair.poll(Server),
+        Some(Event::Path(PathEvent::Established { id  })) if id == path_id
+    );
+    Ok(())
 }
 
 #[test]
@@ -2144,14 +2755,15 @@ fn paths_blocked_retransmission() -> TestResult {
     assert_eq!(pair.stats(Client).frame_tx.paths_blocked, 1);
     pair.server.inbound.clear(); // We drop the PATHS_BLOCKED frame
     pair.drive();
-    assert_eq!(pair.stats(Client).frame_tx.paths_blocked, 2);
+    // The lost frame is retransmitted on PTO, where both probe packets may carry it.
+    assert!(pair.stats(Client).frame_tx.paths_blocked >= 2);
     Ok(())
 }
 
 /// This test used to generate a PROTOCOL_VIOLATION error from just packet loss and delayed packets.
 ///
-/// The problem was receiving a PATH_CIDS_BLOCKED frame with path_id=1 and next_seq=1 when the server
-/// side had already abandoned and discarded path 1.
+/// The problem was receiving a PATH_CIDS_BLOCKED frame with path_id=1 and next_seq=1 when the
+/// server side had already abandoned and discarded path 1.
 /// In that case, we assumed the other side would violate the protocol, whereas in reality it's just
 /// a (very) delayed packet.
 ///
@@ -2167,17 +2779,20 @@ fn regression_delayed_path_cids_blocked() -> TestResult {
     pair.drive_client(); // Client sends Initial
     pair.drive_server(); // Server receives Initial, sends Handshake
     pair.drive_client(); // Client receives Handshake, sends handshake confirmed
-    pair.drive_server(); // Server receives handshake confirmed, sends PATH_NEW_CONNECTION_ID and confirms handshake itself
-    // Capture the server's PATH_NEW_CONNECTION_ID frames so the client generates a PATH_CIDS_BLOCKED frame on the next open_path call.
-    // This only works, because the server's outbound packet is constructed inefficiently:
-    // The PATH_NEW_CONNECTION_ID frames should *actually* be coaleced together with the server's handshake response instead of
-    // being put into a separate datagram. See also <https://github.com/n0-computer/noq/issues/66>
+    pair.drive_server(); // Server receives handshake confirmed, sends
+    // PATH_NEW_CONNECTION_ID and confirms handshake itself Capture the server's
+    // PATH_NEW_CONNECTION_ID frames so the client generates a PATH_CIDS_BLOCKED frame on
+    // the next open_path call. This only works, because the server's outbound packet is
+    // constructed inefficiently: The PATH_NEW_CONNECTION_ID frames should *actually* be
+    // coaleced together with the server's handshake response instead of being put into a
+    // separate datagram. See also <https://github.com/n0-computer/noq/issues/66>
     let (_, captured_server_cids) = pair.client.inbound.pop_last().unwrap();
     pair.drive_client(); // Client receives confirmed handshake, but not PATH_NEW_CONNECTION_ID frames
     let server_ch = pair.server.assert_accept();
     pair.finish_connect(client_ch, server_ch);
 
-    // Attempting to open a path on the client side will fail, because we're missing the CIDs for path 1 and more
+    // Attempting to open a path on the client side will fail, because we're missing the CIDs for
+    // path 1 and more
     let mut pair = ConnPair::new(pair, client_ch, server_ch);
     let server_addr = pair.routes.public_server_addr();
     pair.open_path(
@@ -2274,5 +2889,516 @@ fn regression_discarded_path_stats_are_up_to_date() -> TestResult {
     assert_ne!(discarded_stats.cwnd, 0);
     assert_ne!(discarded_stats.current_mtu, 0);
 
+    Ok(())
+}
+
+/// The addresses of a second path, and a connection that never gives that path up by time.
+fn second_path_without_idle_timeout() -> TestResult<(ConnPair, FourTuple)> {
+    let client_addr_two = "[::1:2]:1".parse()?;
+    let server_addr_two = "[::2:2]:1".parse()?;
+    let mut builder =
+        ConnPair::builder()
+            .enable_multipath()
+            .with_routes(ManyToManyRouting::from_routes(
+                [(Pair::CLIENT_ADDR, 0), (client_addr_two, 1)],
+                [(Pair::SERVER_ADDR, 0), (server_addr_two, 1)],
+            ));
+    for config in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
+        config.default_path_max_idle_timeout(None);
+        config.keep_alive_interval(Some(Duration::from_secs(5)));
+        config.default_path_keep_alive_interval(Some(Duration::from_secs(5)));
+    }
+    let pair = builder.connect();
+    let network_path = FourTuple {
+        remote: server_addr_two,
+        local_ip: Some(client_addr_two.ip()),
+    };
+    Ok((pair, network_path))
+}
+
+/// Run for `time` of the clock of the test, and hold back what the client receives from `from`.
+fn drive_holding_back(
+    pair: &mut ConnPair,
+    from: core::net::SocketAddr,
+    time: Duration,
+) -> Vec<Inbound> {
+    let mut held = Vec::new();
+    let end = pair.time + time;
+    while pair.time < end {
+        pair.drive_client();
+        pair.drive_server();
+        let inbound: Vec<_> = pair.client.inbound.drain().collect();
+        for (at, datagram) in inbound {
+            if datagram.remote == from {
+                held.push(datagram);
+            } else {
+                pair.client.inbound.push(at, datagram);
+            }
+        }
+        assert!(pair.advance_time(), "both sides are idle");
+    }
+    held
+}
+
+/// The rate behind the limit on unconfirmed challenges: an unanswered path without an idle
+/// timeout re-sends a challenge each 2 s for as long as the connection lives.
+#[test]
+fn unanswered_path_keeps_sending_challenges() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, network_path) = second_path_without_idle_timeout()?;
+    pair.open_path(Client, network_path, PathStatus::Available)?;
+    let before = pair.stats(Client).frame_tx.path_challenge;
+
+    drive_holding_back(&mut pair, network_path.remote, Duration::from_secs(3_600));
+
+    let sent = pair.stats(Client).frame_tx.path_challenge - before;
+    std::println!("path challenges in one hour: {sent}");
+    assert!(sent > 1_700, "sent {sent}");
+    Ok(())
+}
+
+/// More checks than the limit get no answer in time. A late answer to a forgotten one is
+/// ignored, and an answer to a newer one still validates the path.
+#[test]
+fn late_path_responses_past_the_challenge_limit() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, network_path) = second_path_without_idle_timeout()?;
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    let mut held = drive_holding_back(&mut pair, network_path.remote, Duration::from_secs(200));
+    assert!(pair.stats(Client).frame_tx.path_challenge > 32 + 8);
+    while pair.poll(Client).is_some() {}
+
+    // The oldest answers first, until one PATH_RESPONSE has arrived.
+    let responses = pair.stats(Client).frame_rx.path_response;
+    let mut oldest = held.drain(..8);
+    while pair.stats(Client).frame_rx.path_response == responses {
+        let datagram = oldest.next().expect("an early datagram carries a response");
+        let now = pair.time;
+        pair.client.inbound.push(now, datagram);
+        pair.drive_client();
+    }
+    drop(oldest);
+    while let Some(event) = pair.poll(Client) {
+        assert!(
+            !matches!(
+                event,
+                Event::Path(PathEvent::Established { .. }) | Event::ConnectionLost { .. }
+            ),
+            "a forgotten challenge changed the connection: {event:?}"
+        );
+    }
+
+    // Then the newest ones.
+    let now = pair.time;
+    for datagram in held.split_off(held.len().saturating_sub(4)) {
+        pair.client.inbound.push(now, datagram);
+    }
+    pair.drive_client();
+    let mut established = false;
+    while let Some(event) = pair.poll(Client) {
+        assert!(!matches!(event, Event::ConnectionLost { .. }), "{event:?}");
+        established |= matches!(
+            event,
+            Event::Path(PathEvent::Established { id }) if id == path_id
+        );
+    }
+    assert!(established, "a newer response did not validate the path");
+    Ok(())
+}
+
+/// Counts the WARN and ERROR events of the thread that installs it.
+struct CountsWarnings(Arc<core::sync::atomic::AtomicUsize>);
+
+impl tracing::Subscriber for CountsWarnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() <= tracing::Level::WARN {
+            self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The idle timer of the last open path fires without a warning. Two paths carry the same idle
+/// timeout and no traffic: the first to expire is abandoned, the second is the last open path,
+/// which stays, and the connection idle timeout governs it from there.
+#[test]
+fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
+    let warnings = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .server_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(8)));
+    // The connection idle timeout is off, so that only the path timers end anything here.
+    builder.server_transport_cfg.max_idle_timeout = None;
+    builder.client_transport_cfg.max_idle_timeout = None;
+    let mut pair = builder.connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    while pair.poll(Server).is_some() {}
+
+    // No traffic: both idle timers expire. The first path goes, the second must stay.
+    let mut first_gone = false;
+    for _ in 0..20 {
+        pair.advance_time();
+        pair.drive();
+        while let Some(event) = pair.poll(Client) {
+            if matches!(
+                event,
+                Event::Path(PathEvent::Abandoned {
+                    id: PathId::ZERO,
+                    reason: PathAbandonReason::TimedOut
+                })
+            ) {
+                first_gone = true;
+            }
+        }
+        if first_gone {
+            break;
+        }
+    }
+    assert!(first_gone, "the first idle path was abandoned");
+    // The idle timer of the last open path fires in one of the next steps.
+    for _ in 0..10 {
+        pair.advance_time();
+        pair.drive();
+    }
+
+    assert!(
+        pair.paths(Client).contains(&path1),
+        "the last open path stays: {:?}",
+        pair.paths(Client)
+    );
+    assert!(!pair.is_closed(Client), "the connection stays open");
+    assert_eq!(
+        warnings.load(core::sync::atomic::Ordering::Relaxed),
+        0,
+        "the idle timer of the last open path logged a warning"
+    );
+    Ok(())
+}
+
+/// The endpoint forgot a drained connection. A new path limit must not ask it for anything.
+#[test]
+fn raising_the_path_limit_of_a_drained_connection_is_quiet() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    // The raise must move the smaller of the two limits, or no connection id is due.
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(2);
+    builder
+        .server_transport_cfg
+        .max_concurrent_multipath_paths(8);
+    let mut pair = builder.connect();
+    pair.close(Client, 0, b"done");
+    pair.drive();
+    assert!(pair.is_drained(Client), "the client never drained");
+
+    pair.set_max_concurrent_paths(Client, 8)?;
+    pair.drive();
+    Ok(())
+}
+
+/// A limit that the application lowered stops the new path id for an abandoned path.
+#[test]
+fn no_new_path_id_above_a_lowered_limit() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.set_max_concurrent_paths(Server, 1)?;
+    pair.drive();
+    let before = pair.stats(Client).frame_rx.max_path_id;
+
+    pair.close_path(Client, path_id, 0u8.into())?;
+    pair.drive();
+
+    assert_eq!(pair.stats(Client).frame_rx.max_path_id, before);
+    Ok(())
+}
+
+/// The server confirms the handshake late, after the client gave up path 0. The client still has
+/// its Handshake keys, and discards them when the confirmation arrives.
+#[test]
+fn late_handshake_done_after_path_zero_is_gone() -> TestResult {
+    let _guard = subscribe();
+    let (mut pair, client_config) = ConnPair::builder().enable_multipath().build_pair();
+    let client_ch = pair.begin_connect(client_config);
+    pair.drive_client();
+    pair.drive_server();
+    let server_ch = pair.server.assert_accept();
+    pair.drive_client();
+
+    // The server gets the Finished of the client, and holds its HANDSHAKE_DONE back.
+    pair.server.drive_incoming(pair.time);
+    let events = pair
+        .server
+        .conn_events
+        .remove(&server_ch)
+        .expect("Finished arrived");
+    let server = pair.server.connections.get_mut(&server_ch).unwrap();
+    for event in events {
+        server.handle_event(event);
+    }
+    assert!(server.test_hold_handshake_done());
+
+    let mut pair = ConnPair::new(pair, client_ch, server_ch);
+    pair.drive_bounded(20);
+    let server_addr = pair.routes.public_server_addr();
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive_bounded(20);
+    pair.close_path(Client, PathId::ZERO, 0u8.into())?;
+    pair.drive_bounded(50);
+    assert!(
+        !pair.paths(Client).contains(&PathId::ZERO),
+        "path 0 is gone"
+    );
+
+    pair.conn_mut(Server).test_send_handshake_done();
+    pair.drive_bounded(20);
+    assert!(!pair.is_closed(Client), "the connection stays open");
+    Ok(())
+}
+
+/// An off-path packet is not tracked. An ACK that has it as the largest packet has no send time
+/// for it, so it gives no RTT sample.
+#[test]
+fn acked_off_path_packet_gives_no_rtt_sample() -> TestResult {
+    let _guard = subscribe();
+    let second_client: SocketAddr = "[::1:2]:1".parse()?;
+    let mut routes = ManyToManyRouting::simple_symmetric(
+        [Pair::CLIENT_ADDR, second_client],
+        [Pair::SERVER_ADDR, "[::2:2]:1".parse()?],
+    );
+    // Each packet arrives at once, so only the order of the calls below counts.
+    routes.set_latency(Duration::ZERO);
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal()
+        .with_routes(routes)
+        .connect();
+    // The probe of the client goes to an address with no route. Only the server's probe
+    // arrives.
+    pair.add_nat_traversal_address(Server, "[::9:9]:9".parse()?)?;
+    pair.add_nat_traversal_address(Client, second_client)?;
+    pair.drive();
+
+    // Keep the server's probe of the second client address. Its ACK goes to the first address
+    // and arrives now.
+    pair.initiate_nat_traversal_round(Client)?;
+    pair.drive_client();
+    pair.drive_server();
+    let mut probe = Vec::new();
+    let mut other = Vec::new();
+    while let Some((_, packet)) = pair.client.inbound.pop_first() {
+        if packet.dst_ip == Some(second_client.ip()) {
+            probe.push(packet);
+        } else {
+            other.push(packet);
+        }
+    }
+    assert!(!probe.is_empty(), "no probe from the server");
+    let now = pair.time;
+    for packet in other {
+        pair.client.inbound.push(now, packet);
+    }
+    pair.drive_client();
+
+    // The last acknowledged packet of the client is now old.
+    pair.time += Duration::from_secs(5);
+    pair.ping(Client);
+    pair.drive_client();
+    let mut to_server = Vec::new();
+    while let Some((_, packet)) = pair.server.inbound.pop_first() {
+        to_server.push(packet);
+    }
+
+    // The answer to the probe is off-path. No later packet of the client arrives, so it is the
+    // newest one that the server acknowledges.
+    let responses = pair.stats(Client).frame_tx.path_response;
+    let now = pair.time;
+    for packet in probe {
+        pair.client.inbound.push(now, packet);
+    }
+    pair.drive_client();
+    assert!(pair.stats(Client).frame_tx.path_response > responses);
+    while let Some((_, packet)) = pair.server.inbound.pop_first() {
+        if packet.remote == second_client {
+            to_server.push(packet);
+        }
+    }
+    for packet in to_server {
+        pair.server.inbound.push(now, packet);
+    }
+    pair.drive_server();
+    pair.drive_client();
+
+    let rtt = pair.conn(Client).rtt(PathId::ZERO).expect("path 0");
+    assert!(rtt < Duration::from_millis(100), "RTT {rtt:?}");
+    Ok(())
+}
+
+/// The close timer takes the max PTO of the open paths only. An abandoned path cannot
+/// carry CONNECTION_CLOSE, and its RTT is stale, so it must not stretch the drain.
+#[test]
+fn close_timer_skips_an_abandoned_path() -> TestResult {
+    let _guard = subscribe();
+    let fast = Duration::from_millis(1);
+    let slow = Duration::from_millis(500);
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .with_latency(fast)
+        .connect();
+
+    // Open path 1 on the fast link, then make the link slow and sample the RTT of path 1
+    // alone. Path 0 sends nothing ack-eliciting meanwhile, so its RTT stays fast.
+    let server_addr = pair.routes.public_server_addr();
+    let path1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    pair.routes.set_latency(slow);
+    for _ in 0..3 {
+        pair.ping_path(Client, path1)?;
+        pair.drive();
+    }
+    pair.routes.set_latency(fast);
+    while pair.poll(Client).is_some() {}
+    while pair.poll(Server).is_some() {}
+
+    let rtt_open = pair.rtt(Client, PathId::ZERO).expect("path 0 is open");
+    let rtt_abandoned = pair.rtt(Client, path1).expect("path 1 is open");
+    assert!(
+        rtt_open < 10 * fast && rtt_abandoned > 100 * rtt_open,
+        "the setup needs a fast open path and a slow abandoned one: \
+         rtt_open={rtt_open:?} rtt_abandoned={rtt_abandoned:?}"
+    );
+
+    // Abandon path 1 and close at once, while the abandoned path still drains.
+    pair.close_path(Client, path1, 0u8.into())?;
+    pair.close(Client, 0, b"done");
+    let closed_at = pair.time;
+    loop {
+        let busy = pair.step();
+        if pair.is_drained(Client) {
+            break;
+        }
+        assert!(busy, "the client never drained");
+    }
+    let drained_after = pair.time - closed_at;
+
+    assert!(
+        drained_after < 3 * rtt_abandoned,
+        "the close timer followed the abandoned path: drained after {drained_after:?}, \
+         rtt_open={rtt_open:?} rtt_abandoned={rtt_abandoned:?}"
+    );
+    // PTO = srtt + max(4 * rttvar, 1 ms) + max_ack_delay (25 ms by default), and rttvar
+    // is below srtt on a steady link.
+    let pto_open_at_most = 5 * rtt_open + Duration::from_millis(26);
+    assert!(
+        drained_after <= 3 * pto_open_at_most,
+        "the drain is longer than 3 * PTO of the open path: drained after {drained_after:?}, \
+         rtt_open={rtt_open:?}"
+    );
+    Ok(())
+}
+
+/// The close timer ignores a backup path while a path that is not backup is open. A backup
+/// path carries no data, so its RTT estimate is sampled rarely and its variance is large: it
+/// must not stretch the drain of a connection that has a fast path to close on.
+#[test]
+fn close_timer_skips_a_backup_path() -> TestResult {
+    let _guard = subscribe();
+    let fast = Duration::from_millis(1);
+    let slow = Duration::from_millis(500);
+    let mut pair = ConnPair::builder()
+        .enable_multipath()
+        .with_latency(fast)
+        .connect();
+
+    // Open path 1 as a backup path, then make the link slow and sample the RTT of path 1
+    // alone. Path 0 sends nothing ack-eliciting meanwhile, so its RTT stays fast.
+    let server_addr = pair.routes.public_server_addr();
+    let path1 = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Backup,
+    )?;
+    pair.drive();
+    pair.routes.set_latency(slow);
+    for _ in 0..3 {
+        pair.ping_path(Client, path1)?;
+        pair.drive();
+    }
+    pair.routes.set_latency(fast);
+    while pair.poll(Client).is_some() {}
+    while pair.poll(Server).is_some() {}
+
+    let rtt_open = pair.rtt(Client, PathId::ZERO).expect("path 0 is open");
+    let rtt_backup = pair.rtt(Client, path1).expect("path 1 is open");
+    assert!(
+        rtt_open < 10 * fast && rtt_backup > 100 * rtt_open,
+        "the setup needs a fast open path and a slow backup one: \
+         rtt_open={rtt_open:?} rtt_backup={rtt_backup:?}"
+    );
+
+    // Close at once. The backup path stays open: it is not abandoned.
+    pair.close(Client, 0, b"done");
+    let closed_at = pair.time;
+    loop {
+        let busy = pair.step();
+        if pair.is_drained(Client) {
+            break;
+        }
+        assert!(busy, "the client never drained");
+    }
+    let drained_after = pair.time - closed_at;
+
+    assert!(
+        drained_after < 3 * rtt_backup,
+        "the close timer followed the backup path: drained after {drained_after:?}, \
+         rtt_open={rtt_open:?} rtt_backup={rtt_backup:?}"
+    );
+    // PTO = srtt + max(4 * rttvar, 1 ms) + max_ack_delay (25 ms by default), and rttvar
+    // is below srtt on a steady link.
+    let pto_open_at_most = 5 * rtt_open + Duration::from_millis(26);
+    assert!(
+        drained_after <= 3 * pto_open_at_most,
+        "the drain is longer than 3 * PTO of the open path: drained after {drained_after:?}, \
+         rtt_open={rtt_open:?}"
+    );
     Ok(())
 }
