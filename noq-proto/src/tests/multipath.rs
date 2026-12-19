@@ -15,8 +15,8 @@ use crate::{
     ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
-    ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamAffinity, StreamEvent,
-    TransportErrorCode, n0_nat_traversal,
+    ClosePathError, Dir, Event, PathAbandonReason, PathError, PathEvent, StreamAffinity,
+    StreamEvent, TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
@@ -3400,5 +3400,122 @@ fn close_timer_skips_a_backup_path() -> TestResult {
         "the drain is longer than 3 * PTO of the open path: drained after {drained_after:?}, \
          rtt_open={rtt_open:?}"
     );
+    Ok(())
+}
+
+/// The paths that a client can still open: the ids above the used ones, up to the lower limit.
+#[test]
+fn remaining_path_ids_counts_the_unused_ids() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    // 9 concurrent paths allow the path ids 0 to 8.
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(9);
+    builder
+        .server_transport_cfg
+        .max_concurrent_multipath_paths(13);
+    let mut pair = builder.connect();
+    assert_eq!(pair.conn(Client).remaining_path_ids(), Some(8));
+
+    let server_addr = pair.routes.public_server_addr();
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    assert_eq!(pair.conn(Client).remaining_path_ids(), Some(7));
+    Ok(())
+}
+
+#[test]
+fn remaining_path_ids_is_none_without_multipath() -> TestResult {
+    let _guard = subscribe();
+    let pair = ConnPair::builder().connect();
+    assert_eq!(pair.conn(Client).remaining_path_ids(), None);
+    assert_eq!(pair.conn(Server).remaining_path_ids(), None);
+    Ok(())
+}
+
+/// At 0 the next open_path fails. A closed path does not give its id back.
+#[test]
+fn remaining_path_ids_is_0_at_the_limit() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path = FourTuple::from_remote(server_addr);
+    let mut last = PathId::ZERO;
+    while pair.conn(Client).remaining_path_ids() != Some(0) {
+        last = pair.open_path(Client, path, PathStatus::Available)?;
+    }
+    assert_matches!(
+        pair.open_path(Client, path, PathStatus::Available),
+        Err(PathError::MaxPathIdReached)
+    );
+    pair.drive();
+    pair.close_path(Client, last, 0u8.into())?;
+    assert_eq!(pair.conn(Client).remaining_path_ids(), Some(0));
+    Ok(())
+}
+
+/// The number grows when the peer raises its limit.
+#[test]
+fn remaining_path_ids_grows_when_the_peer_raises_its_limit() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(13);
+    builder
+        .server_transport_cfg
+        .max_concurrent_multipath_paths(3);
+    let mut pair = builder.connect();
+    assert_eq!(pair.conn(Client).remaining_path_ids(), Some(2));
+
+    pair.set_max_concurrent_paths(Server, 8)?;
+    pair.drive();
+    assert_eq!(pair.conn(Client).remaining_path_ids(), Some(7));
+    Ok(())
+}
+
+/// A path that was just opened is not listed before its validation ended.
+#[test]
+fn open_paths_lists_a_path_when_it_is_established() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    assert_eq!(pair.conn(Client).open_paths(), vec![PathId::ZERO]);
+
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    assert!(pair.conn(Client).paths().contains(&path_id));
+    assert_eq!(pair.conn(Client).open_paths(), vec![PathId::ZERO]);
+
+    pair.drive();
+    assert_eq!(pair.conn(Client).open_paths(), vec![PathId::ZERO, path_id]);
+    assert_eq!(pair.conn(Server).open_paths(), vec![PathId::ZERO, path_id]);
+    Ok(())
+}
+
+/// An abandoned path stays in `paths()` until it is discarded, but it is not open.
+#[test]
+fn open_paths_does_not_list_an_abandoned_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path_id = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    assert_eq!(pair.conn(Client).open_paths(), vec![PathId::ZERO, path_id]);
+
+    pair.close_path(Client, path_id, 0u8.into())?;
+    assert!(pair.conn(Client).paths().contains(&path_id));
+    assert_eq!(pair.conn(Client).open_paths(), vec![PathId::ZERO]);
     Ok(())
 }

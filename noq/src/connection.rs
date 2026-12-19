@@ -949,6 +949,25 @@ impl Connection {
         crate::ObservedExternalAddr::new(conn.observed_external_addr.subscribe())
     }
 
+    /// How many more paths [`Self::open_path`] can open now, or `None` before multipath is
+    /// negotiated
+    ///
+    /// When this is 0, `open_path` gives [`PathError::MaxPathIdReached`]. The number grows when
+    /// the peer allows more path ids. Path ids are never used again. Only a client opens paths.
+    pub fn remaining_path_ids(&self) -> Option<u32> {
+        let conn = self.0.lock_without_waking("remaining_path_ids");
+        conn.inner.remaining_path_ids()
+    }
+
+    /// The paths that are established and not abandoned, in ascending order
+    ///
+    /// A path that was just opened is listed when its validation ended. An abandoned path is not
+    /// listed, also before it is discarded.
+    pub fn open_paths(&self) -> Vec<PathId> {
+        let conn = self.0.lock_without_waking("open_paths");
+        conn.inner.open_paths()
+    }
+
     /// Is multipath enabled?
     // TODO(flub): not a useful API, once we do real things with multipath we can remove
     // this again.

@@ -1075,6 +1075,8 @@ async fn test_multipath_negotiated() {
             .await
             .unwrap();
         assert!(conn.is_multipath_enabled());
+        assert_eq!(conn.remaining_path_ids(), Some(0));
+        assert_eq!(conn.open_paths(), vec![PathId::ZERO]);
     }
     .instrument(info_span!("client"));
 

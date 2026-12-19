@@ -600,12 +600,7 @@ impl Connection {
             return Err(PathError::ServerSideNotAllowed);
         }
 
-        let max_abandoned = self.abandoned_paths.max();
-        let max_used = self.paths.keys().last().copied();
-        let path_id = max_abandoned
-            .max(max_used)
-            .unwrap_or(PathId::ZERO)
-            .saturating_add(1u8);
+        let path_id = self.next_path_id();
 
         if path_id > max_path_id {
             self.spaces[SpaceId::Data].pending.paths_blocked = Some(self.remote_max_path_id);
@@ -623,6 +618,35 @@ impl Connection {
         path.status.local_update(initial_status);
 
         Ok(path_id)
+    }
+
+    /// The id that [`Self::open_path`] gives to the next path
+    ///
+    /// A path id is never used again: the id is above every id that is in use or abandoned.
+    fn next_path_id(&self) -> PathId {
+        let max_abandoned = self.abandoned_paths.max();
+        let max_used = self.paths.keys().last().copied();
+        max_abandoned
+            .max(max_used)
+            .unwrap_or(PathId::ZERO)
+            .saturating_add(1u8)
+    }
+
+    /// Returns how many more paths [`Self::open_path`] can open now, or `None` before multipath
+    /// is negotiated.
+    ///
+    /// When this is 0, [`Self::open_path`] gives [`PathError::MaxPathIdReached`]. The number
+    /// grows when the peer sends a `MAX_PATH_ID` frame. The peer sends it when a path ends or when
+    /// it allows more paths. Another limit can still stop `open_path`: the peer must have given
+    /// connection ids for the new path. Only a client opens paths.
+    pub fn remaining_path_ids(&self) -> Option<u32> {
+        let max_path_id = self.max_path_id()?;
+        let next = self.next_path_id();
+        Some(if next > max_path_id {
+            0
+        } else {
+            max_path_id.as_u32() - next.as_u32() + 1
+        })
     }
 
     /// Closes a path and sends a PATH_ABANDON frame with the passed error code.
@@ -873,6 +897,27 @@ impl Connection {
     /// There is no guarantee any of these paths are open or usable.
     pub fn paths(&self) -> Vec<PathId> {
         self.paths.keys().copied().collect()
+    }
+
+    /// Returns the paths that are established and not abandoned, in ascending order.
+    ///
+    /// A path is established when its validation ended. A path that was just opened is not listed
+    /// until then. An abandoned path stays in [`Self::paths`] until it is discarded, but it is
+    /// not listed here.
+    pub fn open_paths(&self) -> Vec<PathId> {
+        let mut open: Vec<PathId> = self
+            .paths
+            .keys()
+            .copied()
+            .filter(|id| !self.abandoned_paths.contains(id))
+            .filter(|id| {
+                self.spaces[SpaceKind::Data]
+                    .path_space(*id)
+                    .is_some_and(|space| space.open_status == OpenStatus::Informed)
+            })
+            .collect();
+        open.sort();
+        open
     }
 
     /// Gets the local [`PathStatus`] for a known [`PathId`]
