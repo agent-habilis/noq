@@ -213,6 +213,9 @@ pub struct Connection {
     spaces: [PacketSpace; 3],
     /// Highest usable packet space.
     highest_space: SpaceKind,
+    /// Packets that arrived before the keys of their packet number space, to be read once those
+    /// keys are available
+    undecryptable: Vec<UndecryptablePacket>,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
     timers: TimerTable,
@@ -417,6 +420,7 @@ impl Connection {
             authentication_failures: 0,
             connection_close_pending: false,
             close_sent: [false; 3],
+            undecryptable: Vec::new(),
 
             ack_frequency: AckFrequencyState::new(get_max_ack_delay(
                 &TransportParameters::default(),
@@ -4451,6 +4455,24 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // A reordered flight of the server can bring a packet ahead of the packet that gives its
+        // keys. Keep it, as a drop costs a loss detection of the server.
+        if self.side.is_client()
+            && partial_decode
+                .space_kind()
+                .is_some_and(|space| space > self.highest_space)
+            && self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS
+        {
+            trace!("buffering packet that arrived before its keys");
+            self.undecryptable.push(UndecryptablePacket {
+                network_path,
+                path_id,
+                ecn,
+                packet: partial_decode,
+            });
+            return;
+        }
+
         let qlog = QlogRecvPacket::new(partial_decode.len());
         if let Some(decoded) = self
             .crypto_state
@@ -4466,6 +4488,26 @@ impl Connection {
                 qlog,
             );
         }
+
+        // The packet just handled may have brought keys.
+        for early in mem::take(&mut self.undecryptable) {
+            match early.packet.space_kind().cmp(&Some(self.highest_space)) {
+                cmp::Ordering::Greater => self.undecryptable.push(early),
+                _ => self.handle_decode(
+                    now,
+                    early.network_path,
+                    early.path_id,
+                    early.ecn,
+                    early.packet,
+                ),
+            }
+        }
+    }
+
+    /// How many packets wait for keys of a later packet number space
+    #[cfg(test)]
+    pub(crate) fn undecryptable_len(&self) -> usize {
+        self.undecryptable.len()
     }
 
     /// Handles a packet with header protection removed.
@@ -7902,6 +7944,17 @@ const MAX_PTO_INTERVAL: Duration = Duration::from_secs(2);
 // The peer controls the PTO through its ACK timing. Without this bound it decides how long a
 // silent connection or a graceful close lasts.
 const MAX_THREE_PTO: Duration = Duration::from_secs(60);
+
+/// Maximum number of packets kept until the keys of their packet number space are available
+const MAX_UNDECRYPTABLE_PACKETS: usize = 4;
+
+/// A packet received before the keys of its packet number space were available
+struct UndecryptablePacket {
+    network_path: FourTuple,
+    path_id: PathId,
+    ecn: Option<EcnCodepoint>,
+    packet: PartialDecode,
+}
 
 /// The idle time, below which we use the shorter [`MAX_PTO_FAST_INTERVAL`].
 const MIN_IDLE_FOR_FAST_PTO: Duration = Duration::from_secs(25);

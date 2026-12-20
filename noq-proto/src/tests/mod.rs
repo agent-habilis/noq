@@ -6436,3 +6436,33 @@ fn handshake_packet_before_its_keys_does_not_cost_a_probe_timeout() {
         "the handshake took {elapsed:?}"
     );
 }
+
+/// The packets that arrive before their keys are kept up to a bound. A fifth packet is dropped.
+#[test]
+fn packets_ahead_of_their_keys_are_kept_up_to_a_bound() {
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = pair_with_a_large_server_flight();
+    pair.routes.set_latency(Duration::from_millis(100));
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    while pair.client.inbound.next_recv_time().is_none() {
+        pair.drive_server();
+        assert!(pair.advance_time(), "the server never answered");
+    }
+
+    let flight: Vec<_> = pair.client.inbound.drain().collect();
+    let (arrival, ahead) = flight.last().cloned().unwrap();
+    assert!(
+        !packet_levels(&pair, &ahead.packet).contains(&EncryptionLevel::Initial),
+        "the last datagram of the flight holds no Initial packet"
+    );
+    for n in 0..5 {
+        pair.client
+            .inbound
+            .push(arrival + Duration::from_micros(n), ahead.clone());
+    }
+    pair.time = arrival + Duration::from_micros(10);
+    pair.client.drive(pair.time);
+
+    assert_eq!(pair.client_conn_mut(client_ch).undecryptable_len(), 4);
+}

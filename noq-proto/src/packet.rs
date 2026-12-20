@@ -79,6 +79,18 @@ impl PartialDecode {
         self.encryption_level() == Some(EncryptionLevel::Initial)
     }
 
+    /// The packet number space of the packet, if keys of that space can read it
+    ///
+    /// A 0-RTT packet has no space here: a client never receives one.
+    pub(crate) fn space_kind(&self) -> Option<SpaceKind> {
+        match self.encryption_level()? {
+            EncryptionLevel::Initial => Some(SpaceKind::Initial),
+            EncryptionLevel::Handshake => Some(SpaceKind::Handshake),
+            EncryptionLevel::OneRtt => Some(SpaceKind::Data),
+            EncryptionLevel::ZeroRtt => None,
+        }
+    }
+
     pub(crate) fn encryption_level(&self) -> Option<EncryptionLevel> {
         use ProtectedHeader::*;
         match self.plain_header {
