@@ -6253,6 +6253,49 @@ fn close_with_only_initial_keys_sends_one_packet() {
     );
 }
 
+/// A client that holds 0-RTT keys, and no 1-RTT keys, closes in the Initial space only: a close
+/// cannot go in the Data space without 1-RTT keys. The pending close must then end after the
+/// Initial close, and not wait for a space that cannot send it.
+#[test]
+fn close_with_zero_rtt_keys_sends_one_initial_packet() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let config = client_config();
+
+    let first_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(first_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+
+    pair.routes.as_basic_mut().client_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1);
+    pair.routes.set_latency(Duration::from_millis(600));
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    let levels = drive_client_until_drained(&mut pair, client_ch);
+
+    assert_eq!(
+        levels
+            .iter()
+            .filter(|l| **l == EncryptionLevel::Initial)
+            .count(),
+        1,
+        "{levels:?}"
+    );
+    assert!(
+        levels
+            .iter()
+            .all(|l| matches!(l, EncryptionLevel::Initial | EncryptionLevel::ZeroRtt)),
+        "{levels:?}"
+    );
+}
+
 /// A connection that reads a CONNECTION_CLOSE of its peer is draining, and a draining connection
 /// sends nothing, not even a CONNECTION_CLOSE that its own close left pending in a space. The
 /// pacer holds that close back, and the peer close arrives before it is due.
