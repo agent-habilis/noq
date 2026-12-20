@@ -6378,3 +6378,61 @@ fn close_in_first_packet_drains_after_close_timer() {
     conn.handle_timeout(deadline);
     assert!(conn.is_drained());
 }
+/// A client and a server whose Handshake packet fills a datagram of its own: the certificate of the
+/// server has so many names that it does not coalesce with the Initial packet.
+fn pair_with_a_large_server_flight() -> (Pair, ClientConfig) {
+    let names: Vec<alloc::string::String> =
+        core::iter::once(alloc::string::String::from("localhost"))
+            .chain((0..40).map(|n| alloc::format!("host-{n}.example.test")))
+            .collect();
+    let key = rcgen::generate_simple_self_signed(names).unwrap();
+    let server_cfg = server_config_with_cert(
+        key.cert.der().clone(),
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into()),
+    );
+    let client_cfg = client_config_with_certs(vec![key.cert.der().clone()]);
+    (Pair::new(Default::default(), server_cfg), client_cfg)
+}
+
+/// Deliver the datagrams that wait for the client in the reverse order.
+fn reverse_inbound_of_client(pair: &mut Pair) {
+    let flight: Vec<_> = pair.client.inbound.drain().collect();
+    for (n, (time, inbound)) in flight.into_iter().rev().enumerate() {
+        pair.client
+            .inbound
+            .push(time + Duration::from_micros(n as u64), inbound);
+    }
+}
+
+/// The Handshake packet of the server reaches the client before the Initial packet that gives
+/// the keys to read it. The client keeps the packet until the keys arrive: the handshake does not
+/// wait for a probe timeout of the server.
+#[test]
+fn handshake_packet_before_its_keys_does_not_cost_a_probe_timeout() {
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = pair_with_a_large_server_flight();
+    pair.routes.set_latency(Duration::from_millis(100));
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    while pair.client.inbound.next_recv_time().is_none() {
+        pair.drive_server();
+        assert!(pair.advance_time(), "the server never answered");
+    }
+    reverse_inbound_of_client(&mut pair);
+
+    let first = packet_levels(&pair, &pair.client.inbound[0].packet);
+    assert!(
+        !first.contains(&EncryptionLevel::Initial),
+        "the first datagram of the client carries {first:?}"
+    );
+
+    let start = pair.time;
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step(), "the handshake stalled");
+    }
+    let elapsed = pair.time - start;
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "the handshake took {elapsed:?}"
+    );
+}
