@@ -39,6 +39,7 @@ use crate::{
     crypto::rustls::{QuicServerConfig, configured_provider},
     frame::{self, Frame, FrameStruct},
     packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode},
+    connection::EncryptionLevel,
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     tests::util::{BwLimitConfig, BwLimitedRouting},
     transport_parameters::TransportParameters,
@@ -6014,6 +6015,289 @@ fn draining_connection_ignores_coalesced_protocol_violation() {
     };
     let (_, conn) = server.accept(incoming, now, &mut buf, None).unwrap();
     assert!(conn.is_draining());
+}
+
+/// A controller that paces at 12 kB/s: one datagram of 1200 bytes every 100 ms, as the pacer of a
+/// connection that has sent a lot allows.
+#[derive(Clone, Debug)]
+struct SlowPacer;
+
+impl Controller for SlowPacer {
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost: u64,
+    ) {
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window: self.window(),
+            ssthresh: None,
+            pacing_rate: Some(12_000),
+            send_quantum: None,
+            bandwidth_estimate: None,
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for SlowPacer {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Self)
+    }
+}
+
+/// The levels of the packets in one datagram, in order of appearance.
+fn packet_levels(pair: &Pair, datagram: &[u8]) -> Vec<EncryptionLevel> {
+    let cid_parser =
+        FixedLengthConnectionIdParser::new(RandomConnectionIdGenerator::default().cid_len());
+    let mut levels = Vec::new();
+    let mut next = Some(BytesMut::from(datagram));
+    while let Some(data) = next {
+        let (decode, remaining) = PartialDecode::new(
+            data,
+            &cid_parser,
+            DEFAULT_SUPPORTED_VERSIONS,
+            pair.client.config().grease_quic_bit,
+        )
+        .expect("the datagram decodes");
+        levels.extend(decode.encryption_level());
+        next = remaining;
+    }
+    levels
+}
+
+/// Drive the client once, and return the level of each packet it sent in that step. The client
+/// reads what is due for it first.
+fn drive_client_levels(pair: &mut Pair) -> Vec<EncryptionLevel> {
+    let now = pair.time;
+    pair.client.drive(now);
+    let levels = pair
+        .client
+        .outbound
+        .iter()
+        .flat_map(|(_, datagram)| packet_levels(pair, datagram))
+        .collect();
+    pair.drive_client();
+    levels
+}
+
+/// Drive the client until its connection is drained. The server reads what the client sends, and
+/// what the server sends back is not delivered to the client. Returns the level of each packet
+/// the client sent.
+fn drive_client_until_drained(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+) -> Vec<EncryptionLevel> {
+    let mut levels = Vec::new();
+    for _ in 0..10_000 {
+        levels.extend(drive_client_levels(pair));
+        pair.drive_server();
+        pair.client.inbound.clear();
+        if pair.client_conn_mut(client_ch).is_drained() {
+            return levels;
+        }
+        assert!(
+            pair.advance_time(),
+            "the client has a timer while it closes"
+        );
+    }
+    panic!("the client connection never drained");
+}
+
+/// Hand the flight of the server to a client without letting the client answer. The client then
+/// holds its Initial and Handshake keys, and it has an RTT sample, so the pacer holds its
+/// sends back.
+fn client_with_handshake_keys(pair: &mut Pair, latency: Duration) -> ConnectionHandle {
+    pair.routes.set_latency(latency);
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(SlowPacer));
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    // The Initial packet of the client reaches the server, and the flight of the server comes
+    // back. The client does not run before the flight is due, so its timers do not fire first.
+    while pair
+        .client
+        .inbound
+        .next_recv_time()
+        .is_none_or(|time| time > pair.time)
+    {
+        pair.drive_server();
+        assert!(pair.advance_time());
+    }
+
+    let now = pair.time;
+    pair.client.drive_incoming(now);
+    let events: Vec<_> = pair
+        .client
+        .conn_events
+        .remove(&client_ch)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let conn = pair.client.connections.get_mut(&client_ch).unwrap();
+    for event in events {
+        conn.handle_event(event);
+    }
+    client_ch
+}
+
+/// A client that closes with Initial and Handshake keys sends one CONNECTION_CLOSE in each of the
+/// two spaces. The pacer delays the second packet. The Initial packet must not be sent again
+/// while the Handshake packet waits: a peer that reads only the Handshake packet would never
+/// see the close.
+#[test]
+fn close_sends_one_packet_in_each_space() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = client_with_handshake_keys(&mut pair, Duration::from_millis(300));
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    // A packet of the server in flight would make the client answer it with another close: that is
+    // the reply to incoming packets that RFC 9000 10.2.1 allows. This test has none.
+    pair.client.inbound.clear();
+    let levels = drive_client_until_drained(&mut pair, client_ch);
+
+    let count = |level| levels.iter().filter(|l| **l == level).count();
+    assert_eq!(count(EncryptionLevel::Initial), 1, "{levels:?}");
+    assert_eq!(count(EncryptionLevel::Handshake), 1, "{levels:?}");
+}
+
+/// A server that has dropped its Handshake keys reads the CONNECTION_CLOSE in the 1-RTT space
+/// only. The client sends its close while the HANDSHAKE_DONE of the server is still in flight, so
+/// it holds Handshake and 1-RTT keys. The Handshake packet goes first, then the 1-RTT packet. This
+/// is a guard: it is green before the fix too, because the packets of these 2 spaces are small and
+/// the pacer lets them go out together.
+#[test]
+fn close_reaches_a_server_that_dropped_its_handshake_keys() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = client_with_handshake_keys(&mut pair, Duration::from_millis(300));
+    // The client answers: its Finished goes out, and it drops its Initial keys. The server reads it
+    // and drops its Handshake keys. What the server sends back is not delivered to the client.
+    let server_ch = pair.server.assert_accept();
+    for _ in 0..100 {
+        pair.drive_client();
+        pair.drive_server();
+        if !pair.server_conn_mut(server_ch).is_handshaking() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+    assert!(
+        !pair.server_conn_mut(server_ch).is_handshaking(),
+        "the server finished its handshake and dropped its Handshake keys"
+    );
+    // The HANDSHAKE_DONE of the server is still in flight to the client.
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    drive_client_until_drained(&mut pair, client_ch);
+
+    let server = pair.server_conn_mut(server_ch);
+    assert!(
+        server.is_draining() || server.is_drained(),
+        "the server never read the close"
+    );
+}
+
+/// With only Initial keys, one CONNECTION_CLOSE goes out in the Initial space. Nothing else.
+#[test]
+fn close_with_only_initial_keys_sends_one_packet() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.routes.set_latency(Duration::from_millis(600));
+    let client_ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    let levels = drive_client_until_drained(&mut pair, client_ch);
+
+    assert_eq!(
+        levels
+            .iter()
+            .filter(|l| **l == EncryptionLevel::Initial)
+            .count(),
+        1,
+        "{levels:?}"
+    );
+    assert!(
+        levels.iter().all(|l| *l == EncryptionLevel::Initial),
+        "{levels:?}"
+    );
+}
+
+/// A connection that reads a CONNECTION_CLOSE of its peer is draining, and a draining connection
+/// sends nothing, not even a CONNECTION_CLOSE that its own close left pending in a space. The
+/// pacer holds that close back, and the peer close arrives before it is due.
+#[test]
+fn draining_connection_sends_nothing() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = client_with_handshake_keys(&mut pair, Duration::from_millis(300));
+    let server_ch = pair.server.assert_accept();
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.routes.set_latency(Duration::from_millis(10));
+
+    let mut sent_while_draining = Vec::new();
+    let mut was_draining = false;
+    for _ in 0..10_000 {
+        let now = pair.time;
+        pair.client.drive(now);
+        was_draining |= pair.client_conn_mut(client_ch).is_draining();
+        if was_draining {
+            for (_, datagram) in &pair.client.outbound {
+                sent_while_draining.extend(packet_levels(&pair, datagram));
+            }
+        }
+        pair.drive_client();
+        pair.drive_server();
+        if pair.client_conn_mut(client_ch).is_drained() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        was_draining,
+        "the client never read the close of the server"
+    );
+    assert_eq!(
+        sent_while_draining,
+        vec![],
+        "the draining client sent packets"
+    );
 }
 
 /// Verifies that receiving a `CONNECTION_CLOSE` in the first Initial packet arms the close
