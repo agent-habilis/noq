@@ -1,5 +1,5 @@
-use std::{
-    borrow::Cow,
+use alloc::{borrow::Cow, string::String};
+use core::{
     fmt::{self, Display},
     mem,
     net::{IpAddr, SocketAddr},
@@ -21,6 +21,8 @@ use crate::{
 #[cfg(feature = "qlog")]
 use super::connection::qlog::ToQlog;
 
+#[cfg(test)]
+use alloc::{vec, vec::Vec};
 #[cfg(test)]
 use crate::varint::varint_u64;
 #[cfg(test)]
@@ -167,7 +169,7 @@ impl FrameType {
 
 impl Decodable for FrameType {
     fn decode<B: Buf>(buf: &mut B) -> coding::Result<Self> {
-        Self::try_from(buf.get_var()?).map_err(|_| coding::UnexpectedEnd)
+        Self::try_from(buf.get_var()?).map_err(|_| UnexpectedEnd)
     }
 }
 
@@ -528,8 +530,8 @@ impl Frame {
     pub(crate) fn is_1rtt(&self) -> bool {
         // See also https://www.ietf.org/archive/id/draft-ietf-quic-multipath-17.html#section-4-1:
         // > All frames defined in this document MUST only be sent in 1-RTT packets.
-        // > If an endpoint receives a multipath-specific frame in a different packet type, it MUST close the
-        // > connection with an error of type PROTOCOL_VIOLATION.
+        // > If an endpoint receives a multipath-specific frame in a different packet type, it MUST
+        // > close the connection with an error of type PROTOCOL_VIOLATION.
 
         self.is_multipath_frame() || self.is_qad_frame()
     }
@@ -903,11 +905,11 @@ pub struct ConnectionClose {
     /// Type of frame that caused the close
     pub frame_type: MaybeFrame,
     /// Human-readable reason for the close
-    #[cfg_attr(test, strategy(proptest::collection::vec(any::<u8>(), 0..64).prop_map(Bytes::from)))]
+    #[cfg_attr(test, strategy(collection::vec(any::<u8>(), 0..64).prop_map(Bytes::from)))]
     pub reason: Bytes,
 }
 
-impl fmt::Display for ConnectionClose {
+impl Display for ConnectionClose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.error_code.fmt(f)?;
         if !self.reason.as_ref().is_empty() {
@@ -954,11 +956,11 @@ pub struct ApplicationClose {
     /// Application-specific reason code
     pub error_code: VarInt,
     /// Human-readable reason for the close
-    #[cfg_attr(test, strategy(proptest::collection::vec(any::<u8>(), 0..64).prop_map(Bytes::from)))]
+    #[cfg_attr(test, strategy(collection::vec(any::<u8>(), 0..64).prop_map(Bytes::from)))]
     pub reason: Bytes,
 }
 
-impl fmt::Display for ApplicationClose {
+impl Display for ApplicationClose {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if !self.reason.as_ref().is_empty() {
             f.write_str(&String::from_utf8_lossy(&self.reason))?;
@@ -1227,7 +1229,7 @@ pub(crate) struct EcnCounts {
     pub ce: u64,
 }
 
-impl std::ops::AddAssign<EcnCodepoint> for EcnCounts {
+impl core::ops::AddAssign<EcnCodepoint> for EcnCounts {
     fn add_assign(&mut self, rhs: EcnCodepoint) {
         match rhs {
             EcnCodepoint::Ect0 => {
@@ -1882,7 +1884,7 @@ pub(crate) struct NewConnectionId {
 }
 
 #[cfg(test)]
-fn connection_id_and_reset_token() -> impl Strategy<Value = (crate::ConnectionId, ResetToken)> {
+fn connection_id_and_reset_token() -> impl Strategy<Value = (ConnectionId, ResetToken)> {
     (any::<ConnectionId>(), any::<[u8; 64]>()).prop_map(|(id, reset_key)| {
         #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
         use aws_lc_rs::hmac;
@@ -1907,8 +1909,8 @@ impl proptest::arbitrary::Arbitrary for NewConnectionId {
             connection_id_and_reset_token(),
         )
             .prop_map(|(path_id, a, b, (id, reset_token))| {
-                let sequence = std::cmp::max(a, b);
-                let retire_prior_to = std::cmp::min(a, b);
+                let sequence = core::cmp::max(a, b);
+                let retire_prior_to = core::cmp::min(a, b);
                 Self {
                     path_id,
                     sequence,
@@ -2114,7 +2116,7 @@ pub(crate) struct ObservedAddr {
 }
 
 impl ObservedAddr {
-    pub(crate) fn new<N: Into<VarInt>>(remote: std::net::SocketAddr, seq_no: N) -> Self {
+    pub(crate) fn new<N: Into<VarInt>>(remote: SocketAddr, seq_no: N) -> Self {
         Self {
             ip: remote.ip(),
             port: remote.port(),
@@ -2301,7 +2303,7 @@ pub(crate) struct AddAddress {
 impl AddAddress {
     /// Smallest number of bytes this type of frame is guaranteed to fit within.
     pub(crate) const SIZE_BOUND: usize = Self {
-        ip: IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ip: IpAddr::V6(core::net::Ipv6Addr::LOCALHOST),
         port: u16::MAX,
         seq_no: VarInt::MAX,
     }
@@ -2662,7 +2664,7 @@ mod test {
     fn test_observed_addr_roundrip() {
         let observed_addr = ObservedAddr {
             seq_no: VarInt(42),
-            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            ip: core::net::Ipv4Addr::LOCALHOST.into(),
             port: 4242,
         };
         let mut buf = Vec::with_capacity(observed_addr.size());
@@ -2740,7 +2742,7 @@ mod test {
             sequence: 31,
             retire_prior_to: 13,
             id: ConnectionId::new(&[0xAB; 8]),
-            reset_token: ResetToken::from([0xCD; crate::RESET_TOKEN_SIZE]),
+            reset_token: ResetToken::from([0xCD; RESET_TOKEN_SIZE]),
         };
         let mut buf = Vec::new();
         cid.encode(&mut buf);
@@ -2799,7 +2801,7 @@ mod test {
     fn test_add_address_roundrip() {
         let add_address = AddAddress {
             seq_no: VarInt(42),
-            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            ip: core::net::Ipv4Addr::LOCALHOST.into(),
             port: 4242,
         };
         let mut buf = Vec::with_capacity(add_address.size());
@@ -2824,7 +2826,7 @@ mod test {
     fn test_reach_out_roundrip() {
         let reach_out = ReachOut {
             round: VarInt(42),
-            ip: std::net::Ipv6Addr::LOCALHOST.into(),
+            ip: core::net::Ipv6Addr::LOCALHOST.into(),
             port: 4242,
         };
         let mut buf = Vec::with_capacity(reach_out.size());

@@ -2,8 +2,8 @@
 
 use crate::connection::RttEstimator;
 use crate::{Duration, Instant};
-use std::any::Any;
-use std::sync::Arc;
+use alloc::{boxed::Box, sync::Arc};
+use core::any::Any;
 
 mod bbr3;
 mod cubic;
@@ -14,7 +14,7 @@ pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 
 /// Common interface for different congestion controllers
-pub trait Controller: Send + Sync + std::fmt::Debug {
+pub trait Controller: Send + Sync + core::fmt::Debug {
     /// One or more packets were just sent
     #[allow(unused_variables)]
     fn on_sent(&mut self, now: Instant, bytes: u64, largest_pn: u64) {}
@@ -22,6 +22,12 @@ pub trait Controller: Send + Sync + std::fmt::Debug {
     /// One packet was just sent
     #[allow(unused_variables)]
     fn on_packet_sent(&mut self, now: Instant, bytes: u16, pn: u64) {}
+
+    /// The connection had data to send but was blocked by the congestion window
+    ///
+    /// Reports the spec's `C.is_cwnd_limited` signal to the controller: the sender fully utilized
+    /// the congestion window at this point in the current round trip.
+    fn on_cwnd_limited(&mut self) {}
 
     /// Packet deliveries were confirmed
     ///
@@ -39,7 +45,8 @@ pub trait Controller: Send + Sync + std::fmt::Debug {
     ) {
     }
 
-    /// Packets are acked in batches, all with the same `now` argument. This indicates one of those batches has completed.
+    /// Packets are acked in batches, all with the same `now` argument. This indicates one of those
+    /// batches has completed.
     #[allow(unused_variables)]
     fn on_end_acks(
         &mut self,
@@ -101,15 +108,16 @@ pub trait Controller: Send + Sync + std::fmt::Debug {
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 
-    /// Retrieve implementation-specific metrics used to populate `qlog` traces when they are enabled
-    /// This is also used to alter the pacing of the connection with
-    /// `pacing_rate` and `send_quantum`
+    /// Retrieve implementation-specific metrics used to populate connection statistics and `qlog`
+    /// traces when they are enabled. This is also used to alter the pacing of the connection with
+    /// `pacing_rate` and `send_quantum`.
     fn metrics(&self) -> ControllerMetrics {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
             pacing_rate: None,
             send_quantum: None,
+            bandwidth_estimate: None,
         }
     }
 
@@ -137,6 +145,8 @@ pub struct ControllerMetrics {
     pub pacing_rate: Option<u64>,
     /// Send Quantum (bytes) used to control the size of packet bursts
     pub send_quantum: Option<u64>,
+    /// Estimated sustainable path bandwidth (bits/s).
+    pub bandwidth_estimate: Option<u64>,
 }
 
 /// Constructs controllers on demand

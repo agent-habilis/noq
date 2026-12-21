@@ -1,4 +1,6 @@
-use std::{cmp::Ordering, io, ops::Range, str};
+use alloc::vec::Vec;
+use core::{cmp::Ordering, ops::Range, str};
+use std::io;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -31,7 +33,9 @@ pub struct PartialDecode {
 
 #[allow(clippy::len_without_is_empty)]
 impl PartialDecode {
-    /// Begin decoding a QUIC packet from `bytes`, returning any trailing data not part of that packet
+    /// Begins decoding a QUIC packet from `bytes`.
+    ///
+    /// Returns any trailing data not part of that packet.
     pub fn new(
         bytes: BytesMut,
         cid_parser: &(impl ConnectionIdParser + ?Sized),
@@ -73,6 +77,18 @@ impl PartialDecode {
 
     pub(crate) fn is_initial(&self) -> bool {
         self.encryption_level() == Some(EncryptionLevel::Initial)
+    }
+
+    /// The packet number space of the packet, if keys of that space can read it
+    ///
+    /// A 0-RTT packet has no space here: a client never receives one.
+    pub(crate) fn space_kind(&self) -> Option<SpaceKind> {
+        match self.encryption_level()? {
+            EncryptionLevel::Initial => Some(SpaceKind::Initial),
+            EncryptionLevel::Handshake => Some(SpaceKind::Handshake),
+            EncryptionLevel::OneRtt => Some(SpaceKind::Data),
+            EncryptionLevel::ZeroRtt => None,
+        }
     }
 
     pub(crate) fn encryption_level(&self) -> Option<EncryptionLevel> {
@@ -1026,6 +1042,7 @@ mod tests {
         use crate::Side;
         use crate::crypto::rustls::{configured_provider, initial_keys, initial_suite_from_provider};
         use rustls::quic::Version;
+        use std::{print, println};
 
         let dcid = ConnectionId::new(&hex!("06b858ec6f80452b"));
         let provider = configured_provider();

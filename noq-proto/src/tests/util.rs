@@ -1,12 +1,21 @@
-use std::{
-    cmp,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    io::{self, Write},
-    mem,
+use alloc::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+use core::{
+    cmp, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     str,
-    sync::{Arc, LazyLock, Mutex},
+};
+use std::{
+    io::{self, Write},
+    net::ToSocketAddrs,
+    print,
+    sync::{LazyLock, Mutex},
 };
 
 use assert_matches::assert_matches;
@@ -19,15 +28,16 @@ use rustls::{
 };
 use tracing::{debug, info, info_span, trace};
 
+use crate::connection::timer::Timer;
 use crate::crypto::rustls::{QuicClientConfig, QuicServerConfig, configured_provider};
 use crate::{
     ClientConfig, ClosePathError, ClosedPath, Connection, ConnectionError, ConnectionEvent,
     ConnectionHandle, ConnectionStats, DatagramEvent, Datagrams, Dir, Duration, EcnCodepoint,
-    Endpoint, EndpointConfig, EndpointEvent, Event, FourTuple, Incoming, Instant,
+    Endpoint, EndpointConfig, EndpointEvent, Event, FourTuple, HashMap, HashSet, Incoming, Instant,
     MultipathNotNegotiated, NetworkChangeHint, PathAbandonReason, PathError, PathId, PathStats,
     PathStatus, RecvStream, SendStream, ServerConfig, SetPathStatusError, Side, StreamId, Streams,
     SystemTime, TokenLog, TokenReuseError, Transmit, TransportConfig, VarInt,
-    congestion::Controller, n0_nat_traversal,
+    config::MtuDiscoveryConfig, congestion::Controller, n0_nat_traversal,
 };
 
 pub(super) const DEFAULT_MTU: usize = 1452;
@@ -42,7 +52,9 @@ pub(super) struct Pair {
     pub(super) epoch: Instant,
     /// Current time
     pub(super) time: Instant,
-    /// Simulates the maximum size allowed for UDP payloads by the link (packets exceeding this size will be dropped)
+    /// Simulates the maximum size allowed for UDP payloads by the link.
+    ///
+    /// Packets exceeding this size will be dropped.
     pub(super) mtu: usize,
     /// Simulates explicit congestion notification
     pub(super) congestion_experienced: bool,
@@ -509,7 +521,7 @@ impl Connection {
 /// A builder for [`ConnPair`], because there are too many with_* methods.
 ///
 /// Long-term we should probably aim to remove all the other constructors.
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 pub(super) struct ConnPairBuilder {
     latency: Option<Duration>,
     mtu: Option<usize>,
@@ -518,7 +530,12 @@ pub(super) struct ConnPairBuilder {
     pub(super) server_endpoint_cfg: EndpointConfig,
     pub(super) client_endpoint_cfg: EndpointConfig,
     server_cfg: Option<ServerConfig>,
+    #[debug(skip)]
+    server_crypto: Option<QuicServerConfig>,
+    #[debug(skip)]
+    client_crypto: Option<QuicClientConfig>,
     routes: Option<Routing>,
+    key_updates: bool,
 }
 
 impl Default for ConnPairBuilder {
@@ -527,6 +544,7 @@ impl Default for ConnPairBuilder {
         let mut transport_cfg = TransportConfig {
             // Assume a low-latency connection so pacing doesn't interfere with the test
             initial_rtt: Duration::from_millis(10),
+            mtu_discovery_config: None,
             ..Default::default()
         };
         #[cfg(feature = "qlog")]
@@ -539,7 +557,10 @@ impl Default for ConnPairBuilder {
             server_endpoint_cfg: Default::default(),
             client_endpoint_cfg: Default::default(),
             server_cfg: None,
+            server_crypto: None,
+            client_crypto: None,
             routes: None,
+            key_updates: false,
         }
     }
 }
@@ -564,6 +585,17 @@ impl ConnPairBuilder {
         self
     }
 
+    /// Enables automatic key updates.
+    ///
+    /// By default a built pair pins the first key phase out of reach, so that a test cannot be
+    /// interrupted by an autonomous key update it never asked for. Tests about key updates
+    /// themselves, or about what an update does to timers and paths, should call this. Peer
+    /// initiated and forced updates (`Self::force_key_update`) work either way.
+    pub(super) fn with_key_update(mut self) -> Self {
+        self.key_updates = true;
+        self
+    }
+
     /// Enables multipath.
     pub(super) fn enable_multipath(mut self) -> Self {
         self.server_transport_cfg
@@ -573,10 +605,15 @@ impl ConnPairBuilder {
         self
     }
 
-    /// Disables MTUD discovery.
-    pub(super) fn disable_mtud_discovery(mut self) -> Self {
-        self.server_transport_cfg.mtu_discovery_config(None);
-        self.client_transport_cfg.mtu_discovery_config(None);
+    /// Enables MTU discovery.
+    ///
+    /// Most tests don't need MTU discovery and this adds more packets that flow between the
+    /// pairs, polluting the logs from what is relevant.
+    pub(super) fn enable_mtud(mut self) -> Self {
+        self.server_transport_cfg
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
+        self.client_transport_cfg
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
         self
     }
 
@@ -587,8 +624,8 @@ impl ConnPairBuilder {
     }
 
     /// Sets the [`Routing`] to use.
-    pub(super) fn with_routes(mut self, routes: Routing) -> Self {
-        self.routes = Some(routes);
+    pub(super) fn with_routes(mut self, routes: impl Into<Routing>) -> Self {
+        self.routes = Some(routes.into());
         self
     }
 
@@ -609,6 +646,18 @@ impl ConnPairBuilder {
         self
     }
 
+    /// Sets the server's TLS configuration.
+    pub(super) fn with_server_crypto(mut self, crypto: QuicServerConfig) -> Self {
+        self.server_crypto = Some(crypto);
+        self
+    }
+
+    /// Sets the client's TLS configuration.
+    pub(super) fn with_client_crypto(mut self, crypto: QuicClientConfig) -> Self {
+        self.client_crypto = Some(crypto);
+        self
+    }
+
     /// Builds an unconnected [`Pair`] and corresponding [`ClientConfig`].
     ///
     /// This is useful if you want to construct a [`ConnPair`] while manually controlling
@@ -617,22 +666,36 @@ impl ConnPairBuilder {
         let Self {
             latency,
             mtu,
-            server_transport_cfg,
-            client_transport_cfg,
+            mut server_transport_cfg,
+            mut client_transport_cfg,
             server_endpoint_cfg,
             client_endpoint_cfg,
             server_cfg,
+            server_crypto,
+            client_crypto,
             routes,
+            key_updates,
         } = self;
 
-        let server_cfg = server_cfg.unwrap_or(ServerConfig {
+        if !key_updates {
+            client_transport_cfg.initial_key_phase_size(Some(u64::MAX));
+            server_transport_cfg.initial_key_phase_size(Some(u64::MAX));
+        }
+
+        let mut server_cfg = server_cfg.unwrap_or(ServerConfig {
             transport: Arc::new(server_transport_cfg),
             ..server_config()
         });
-        let client_cfg = ClientConfig {
+        if let Some(crypto) = server_crypto {
+            server_cfg.crypto = Arc::new(crypto);
+        }
+        let mut client_cfg = ClientConfig {
             transport: Arc::new(client_transport_cfg),
             ..client_config()
         };
+        if let Some(crypto) = client_crypto {
+            client_cfg.crypto = Arc::new(crypto);
+        }
 
         let server = Endpoint::new(
             Arc::new(server_endpoint_cfg),
@@ -680,12 +743,9 @@ pub(super) struct ConnPair {
 }
 
 impl Default for ConnPair {
-    /// Uses the defaults from [`server_config`] and [`client_config`].
+    /// Uses the defaults from [`ConnPairBuilder`].
     fn default() -> Self {
-        let server_cfg = server_config();
-        let client_cfg = client_config();
-        let pair = Pair::new(Default::default(), server_cfg);
-        Self::connect_with(pair, client_cfg)
+        Self::builder().connect()
     }
 }
 
@@ -762,6 +822,40 @@ impl ConnPair {
 
     pub(super) fn poll_timeout(&mut self, side: Side) -> Option<Instant> {
         self.conn_mut(side).poll_timeout()
+    }
+
+    /// Advances virtual time and drives both endpoints until `timer` fires on `side`.
+    ///
+    /// [`Self::drive`] refuses to step past a point where the only timers still pending
+    /// are idle timers (see `Connection::is_idle`), so it cannot be used to reach an idle
+    /// timeout: the timeout is exactly what `is_idle` discounts. This loop keeps stepping
+    /// to each next wakeup until `timer` is no longer armed.
+    ///
+    /// Note that timers fire in `drive_client`/`drive_server`, not in `advance_time`, so
+    /// every step has to drive both endpoints. A timer that is *cancelled* rather than
+    /// fired also ends the loop; callers should still assert on the event they expect, so
+    /// that a cancellation fails loudly instead of passing silently.
+    ///
+    /// Each step advances the clock *before* driving, so packets that must be sent at the
+    /// current time have to be driven out by a preceding [`Self::drive`]; otherwise they
+    /// are queued until after the first step.
+    ///
+    /// Panics if the timer is still armed after 1024 steps.
+    #[track_caller]
+    pub(super) fn drive_until_timer(&mut self, side: Side, timer: Timer) {
+        let mut steps = 0;
+        while self.conn(side).timer_pending(timer).is_some() {
+            // If `timer` is armed, this endpoint has a wakeup scheduled, so the advance
+            // cannot run out of timers.
+            assert!(
+                self.advance_time(),
+                "{timer:?} is armed but no endpoint has a wakeup scheduled"
+            );
+            self.drive_client();
+            self.drive_server();
+            steps += 1;
+            assert!(steps < 1024, "{timer:?} still armed after {steps} steps");
+        }
     }
 
     pub(super) fn poll(&mut self, side: Side) -> Option<Event> {
@@ -1097,7 +1191,7 @@ pub(super) struct TestEndpoint {
     pub(super) accepted: Option<Result<ConnectionHandle, ConnectionError>>,
     pub(super) connections: HashMap<ConnectionHandle, Connection>,
     pub(super) draining_connections: HashSet<ConnectionHandle>,
-    conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
+    pub(super) conn_events: HashMap<ConnectionHandle, VecDeque<ConnectionEvent>>,
     pub(super) captured_packets: Vec<Vec<u8>>,
     pub(super) capture_inbound_packets: bool,
     #[debug("handle_incoming")]
@@ -1105,7 +1199,7 @@ pub(super) struct TestEndpoint {
     pub(super) waiting_incoming: Vec<Incoming>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Inbound {
     pub(super) ecn: Option<EcnCodepoint>,
     pub(super) packet: BytesMut,
@@ -1177,7 +1271,7 @@ impl InboundQueue {
 
     /// Drains all packets, yielding each with its `recv_time`.
     pub(super) fn drain(&mut self) -> impl Iterator<Item = (Instant, Inbound)> {
-        std::mem::take(&mut self.inner)
+        mem::take(&mut self.inner)
             .into_iter()
             .map(|((t, _), v)| (t, v))
     }
@@ -1202,7 +1296,7 @@ impl InboundQueue {
     }
 }
 
-impl std::ops::Index<usize> for InboundQueue {
+impl core::ops::Index<usize> for InboundQueue {
     type Output = Inbound;
     fn index(&self, index: usize) -> &Inbound {
         self.inner
@@ -1427,14 +1521,14 @@ impl TestEndpoint {
     }
 }
 
-impl ::std::ops::Deref for TestEndpoint {
+impl core::ops::Deref for TestEndpoint {
     type Target = Endpoint;
     fn deref(&self) -> &Endpoint {
         &self.endpoint
     }
 }
 
-impl ::std::ops::DerefMut for TestEndpoint {
+impl core::ops::DerefMut for TestEndpoint {
     fn deref_mut(&mut self) -> &mut Endpoint {
         &mut self.endpoint
     }
@@ -1864,8 +1958,9 @@ impl ManyToManyRouting {
 
     fn route_client_to_server(&mut self, transmit: &Transmit, now: Instant) -> RoutingDecision {
         if let Some(client_interface_ip) = transmit.src_ip {
-            // If we have a client interface IP, then we use that to build the packet coming in on the other side.
-            // But we need to check if that is even connected to the server.
+            // If we have a client interface IP, then we use that to build the packet coming in on
+            // the other side. But we need to check if that is even connected to the
+            // server.
             let Some(&(client_addr, _)) = self
                 .server_routes
                 .iter()
@@ -1904,8 +1999,9 @@ impl ManyToManyRouting {
 
     fn route_server_to_client(&mut self, transmit: &Transmit, now: Instant) -> RoutingDecision {
         if let Some(server_interface_ip) = transmit.src_ip {
-            // If we have a server interface IP, then we use that to build the packet coming in on the other side.
-            // But we need to check if that is even connected to the client.
+            // If we have a server interface IP, then we use that to build the packet coming in on
+            // the other side. But we need to check if that is even connected to the
+            // client.
             let Some(&(server_addr, _)) = self
                 .client_routes
                 .iter()
@@ -1942,16 +2038,53 @@ impl ManyToManyRouting {
         }
     }
 
+    /// Creates new routes from interface addresses and their allowed inbound links.
+    ///
+    /// Verifies all interface address are unique, and that all inbound links are valid.
     pub(super) fn from_routes(
-        client_routes: Vec<(SocketAddr, usize)>,
-        server_routes: Vec<(SocketAddr, usize)>,
+        client_routes: impl IntoIterator<Item = (impl ToSocketAddrs, usize)>,
+        server_routes: impl IntoIterator<Item = (impl ToSocketAddrs, usize)>,
     ) -> Self {
+        let client_routes: Vec<_> = client_routes
+            .into_iter()
+            .map(|(to_sockaddr, idx)| {
+                (
+                    to_sockaddr
+                        .to_socket_addrs()
+                        .expect("bad SocketAddr")
+                        .next()
+                        .expect("missing SocketAddr"),
+                    idx,
+                )
+            })
+            .collect();
+        let server_routes: Vec<_> = server_routes
+            .into_iter()
+            .map(|(to_sockaddr, idx)| {
+                (
+                    to_sockaddr
+                        .to_socket_addrs()
+                        .expect("bad SocketAddr")
+                        .next()
+                        .expect("missing SocketAddr"),
+                    idx,
+                )
+            })
+            .collect();
         for (_, idx) in client_routes.iter() {
             assert!(*idx < server_routes.len(), "routing table corrupt");
         }
         for (_, idx) in server_routes.iter() {
             assert!(*idx < client_routes.len(), "routing table corrupt");
         }
+        let mut all_addrs = client_routes.clone();
+        all_addrs.extend_from_slice(&server_routes);
+        all_addrs.dedup_by_key(|(addr, _idx)| *addr);
+        assert_eq!(
+            all_addrs.len(),
+            client_routes.len() + server_routes.len(),
+            "Duplicate interface addresses used"
+        );
         Self {
             client_routes,
             server_routes,
@@ -1986,13 +2119,13 @@ impl ManyToManyRouting {
         }
     }
 
-    /// Adds a new route from an existing server address (identified by index) to a new client address.
+    /// Adds a new route from an existing server address to a new client address.
     pub(super) fn add_client_route(&mut self, client_addr: SocketAddr, server_addr_idx: usize) {
         assert!(server_addr_idx < self.server_routes.len());
         self.client_routes.push((client_addr, server_addr_idx));
     }
 
-    /// Adds a new route from an existing client address (identified by index) to a new server address.
+    /// Adds a new route from an existing client address to a new server address.
     pub(super) fn add_server_route(&mut self, server_addr: SocketAddr, client_addr_idx: usize) {
         assert!(client_addr_idx < self.client_routes.len());
         self.server_routes.push((server_addr, client_addr_idx));
@@ -2049,9 +2182,8 @@ impl ManyToManyRouting {
 /// The client and server both have 2 interfaces:
 ///
 /// 1. One "direct" interface, which has a link to the peer's "direct" interface.
-/// 2. One "nat" interface, which has a link to the peer's "nat" interface. This link
-///    however does not allow an incoming packet unless it has seen an outgoing packet
-///    first.
+/// 2. One "nat" interface, which has a link to the peer's "nat" interface. This link however does
+///    not allow an incoming packet unless it has seen an outgoing packet first.
 ///
 /// When an outgoing transmit has no `src_ip` is set, the source IP is set based on the
 /// destination. This is the same as the kernel selecting the correct outbound interface. If
