@@ -4632,6 +4632,51 @@ fn initial_tail_loss_probe() {
     pair.server.assert_accept();
 }
 
+/// The backoff of the handshake packets does not delay the first data.
+///
+/// The path carries nothing for a time after the client finished its side of the handshake. The
+/// client backs off its probes of the Handshake space. Once the handshake is confirmed, the data
+/// that was lost in that time gets its first probe without that backoff:
+/// <https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.2-3>.
+#[test]
+fn the_backoff_of_the_handshake_ends_with_its_keys() {
+    const DATA: &[u8] = b"hello";
+
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = ConnPair::builder().disable_mtud_discovery().build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        pair.drive_server();
+        assert!(pair.advance_time(), "the handshake goes on");
+        pair.drive_client();
+    }
+    info!("the path is lost, with the last handshake packet of the client");
+    pair.server.inbound.clear();
+    let lost_at = pair.time;
+    let stream = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, stream).write(DATA).unwrap();
+    while pair.time < lost_at + Duration::from_secs(3) {
+        assert!(pair.blackhole_step(true, true), "a side still probes");
+    }
+
+    info!("the path is back");
+    let server_ch = pair.server.assert_accept();
+    while pair.server_conn_mut(server_ch).is_handshaking() {
+        assert!(pair.step(), "a probe of the client confirms the handshake");
+    }
+    let confirmed_at = pair.time;
+    while pair.server_streams(server_ch).accept(Dir::Uni).is_none() {
+        assert!(pair.step(), "the client sends the data again");
+    }
+    let waited = pair.time - confirmed_at;
+    info!(?waited, "the data arrived");
+    assert!(
+        waited < Duration::from_millis(500),
+        "the data waited {waited:?} after the handshake was confirmed"
+    );
+}
+
 #[test]
 fn throughput() -> TestResult {
     const TOTAL_BYTES: usize = 1_000_000;

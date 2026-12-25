@@ -4184,6 +4184,10 @@ impl Connection {
         for (_, packet) in sent_packets.into_iter() {
             path.data.remove_in_flight(&packet);
         }
+        // Discarded keys are progress of the handshake, so the backoff ends with them. Without
+        // this, the first probe of the next space waits for the backoff of the last one:
+        // https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.2-3
+        path.data.pto_count = 0;
 
         self.set_loss_detection_timer(now, PathId::ZERO)
     }
