@@ -11,12 +11,12 @@ use tracing::info;
 
 use crate::{
     ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
-    LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
+    Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
     ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
-    ClosePathError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent, TransportErrorCode,
-    n0_nat_traversal,
+    ClosePathError, ConnectionError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent,
+    TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
@@ -2515,6 +2515,102 @@ fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
         warnings.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "the idle timer of the last open path logged a warning"
+    );
+    Ok(())
+}
+
+/// One step of a pair, with the packets of both sides lost if `silent`. Returns the time at which
+/// the timers of this step fired.
+fn timed_step(pair: &mut ConnPair, silent: bool) -> Instant {
+    let now = pair.time;
+    if !pair.blackhole_step(silent, silent) {
+        pair.time += Duration::from_millis(100);
+    }
+    now
+}
+
+/// The first ack-eliciting packet after a receive restarts the idle timeout of the connection: a
+/// packet that goes out late in the timeout has one full timeout to get its answer.
+#[test]
+fn the_first_send_after_a_receive_restarts_the_idle_timeout() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(30);
+    let mut builder = ConnPair::builder().disable_mtud_discovery();
+    builder
+        .server_transport_cfg
+        .max_idle_timeout(Some(idle.try_into()?));
+    builder
+        .client_transport_cfg
+        .max_idle_timeout(Some(idle.try_into()?));
+    let mut pair = builder.connect();
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+
+    pair.time += idle / 2;
+    let sent_at = pair.time;
+    pair.ping(Client);
+    let mut end = None;
+    while end.is_none() && pair.time < sent_at + 3 * idle {
+        let now = timed_step(&mut pair, true);
+        while let Some(event) = pair.poll(Client) {
+            if matches!(
+                event,
+                Event::ConnectionLost {
+                    reason: ConnectionError::TimedOut
+                }
+            ) {
+                end = Some(now - sent_at);
+            }
+        }
+    }
+    let end = end.expect("the connection to a silent peer ends");
+    assert!(
+        end >= idle && end < idle + Duration::from_secs(2),
+        "the connection ended {end:?} after the packet that had no answer"
+    );
+    Ok(())
+}
+
+/// The first ack-eliciting packet on a path after a receive on it restarts the idle timeout of
+/// that path, also when another path of the connection sends first.
+#[test]
+fn the_first_send_on_a_path_restarts_the_idle_timeout_of_that_path() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(8);
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery();
+    // Only the client has a timeout for a path, and the connection has none.
+    builder.server_transport_cfg.max_idle_timeout = None;
+    builder.client_transport_cfg.max_idle_timeout = None;
+    let mut pair = builder.connect();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let path = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    pair.set_path_max_idle_timeout(Client, path, Some(idle))?;
+    // The peer sends on this path. An ACK alone can come on the other path.
+    pair.ping_path(Server, path)?;
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+
+    pair.time += idle / 2;
+    let sent_at = pair.time;
+    pair.ping(Client);
+    let mut end = None;
+    while end.is_none() && pair.time < sent_at + 3 * idle {
+        let now = timed_step(&mut pair, true);
+        while let Some(event) = pair.poll(Client) {
+            if let Event::Path(PathEvent::Abandoned { id, reason }) = event {
+                assert_eq!(id, path, "only this path has a timeout");
+                assert_matches!(reason, PathAbandonReason::TimedOut);
+                end = Some(now - sent_at);
+            }
+        }
+    }
+    let end = end.expect("the silent path is abandoned");
+    assert!(
+        end >= idle && end < idle + Duration::from_secs(2),
+        "the path ended {end:?} after the packet that had no answer"
     );
     Ok(())
 }
