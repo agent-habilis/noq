@@ -2529,6 +2529,80 @@ fn timed_step(pair: &mut ConnPair, silent: bool) -> Instant {
     now
 }
 
+/// The time from the last packet of the server to the end of the connection at the client. In the
+/// middle of the idle timeout the client opens a second path. From then on the server answers for
+/// `answers_for`, and it is silent before and after that.
+fn idle_end_with_a_new_path(idle: Duration, answers_for: Duration) -> TestResult<Duration> {
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery();
+    builder
+        .server_transport_cfg
+        .max_idle_timeout(Some(idle.try_into()?));
+    builder
+        .client_transport_cfg
+        .max_idle_timeout(Some(idle.try_into()?));
+    let mut pair = builder.connect();
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+
+    let start = pair.time;
+    let open_at = start + idle / 2;
+    let mut opened_at = None;
+    pair.ping(Client);
+    while pair.time < start + 4 * idle {
+        if opened_at.is_none() && pair.time >= open_at {
+            opened_at = Some(pair.time);
+            let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+            pair.open_path(Client, network_path, PathStatus::Available)?;
+        }
+        let silent = opened_at.is_none_or(|at| pair.time >= at + answers_for);
+        let now = timed_step(&mut pair, silent);
+        while let Some(event) = pair.poll(Client) {
+            if matches!(
+                event,
+                Event::ConnectionLost {
+                    reason: ConnectionError::TimedOut
+                }
+            ) {
+                assert!(opened_at.is_some(), "the second path opened before the end");
+                return Ok(now - start);
+            }
+        }
+    }
+    panic!("the connection to a silent peer did not end");
+}
+
+/// A path that opens while the peer is silent does not start the idle timeout of the connection
+/// again. RFC 9000, section 10.1: "An endpoint also restarts its idle timer when sending an
+/// ack-eliciting packet if no other ack-eliciting packets have been sent since last receiving and
+/// processing a packet."
+#[test]
+fn a_new_path_does_not_restart_the_idle_timeout_of_a_silent_peer() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(30);
+    let end = idle_end_with_a_new_path(idle, Duration::ZERO)?;
+    assert!(
+        end >= idle && end < idle + Duration::from_secs(2),
+        "the connection ended {end:?} after the last packet of the peer"
+    );
+    Ok(())
+}
+
+/// A peer that answers on the new path restarts the idle timeout: the connection ends one timeout
+/// after the last answer, not one timeout after the old path went silent.
+#[test]
+fn an_answer_on_a_new_path_restarts_the_idle_timeout() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(30);
+    let end = idle_end_with_a_new_path(idle, Duration::from_secs(5))?;
+    assert!(
+        end >= idle + idle / 2,
+        "the connection ended {end:?} after the start, and the peer answered on the new path"
+    );
+    Ok(())
+}
+
 /// The first ack-eliciting packet after a receive restarts the idle timeout of the connection: a
 /// packet that goes out late in the timeout has one full timeout to get its answer.
 #[test]
