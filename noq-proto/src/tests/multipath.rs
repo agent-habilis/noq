@@ -2529,6 +2529,134 @@ fn timed_step(pair: &mut ConnPair, silent: bool) -> Instant {
     now
 }
 
+/// The client asks the server for probes to an address off the path, and it is silent after one
+/// more packet. Returns the time of the first probe that the server sends after that packet.
+fn probe_after_the_last_packet(pair: &mut ConnPair) -> TestResult<Instant> {
+    pair.initiate_nat_traversal_round(Client)?;
+    let start = pair.time;
+    let mut now = start;
+    while now < start + Duration::from_secs(1) {
+        now = timed_step(pair, false);
+    }
+    // Now the server pauses between two probes. The packet comes in such a pause.
+    pair.time = now + Duration::from_millis(100);
+
+    pair.ping_path(Client, PathId::ZERO)?;
+    let received = pair.stats(Server).udp_rx.datagrams;
+    let mut last_packet = pair.time;
+    while pair.stats(Server).udp_rx.datagrams == received {
+        assert!(pair.time < now + Duration::from_secs(1), "the ping came");
+        last_packet = timed_step(pair, false);
+    }
+
+    let probes = pair.stats(Server).frame_tx.path_challenge;
+    let mut probe_at = pair.time;
+    while pair.stats(Server).frame_tx.path_challenge == probes {
+        assert!(pair.time < now + Duration::from_secs(5), "a probe left");
+        probe_at = timed_step(pair, true);
+    }
+    assert!(probe_at > last_packet, "the probe left after the packet");
+    while pair.poll(Server).is_some() {}
+    Ok(probe_at)
+}
+
+/// Two endpoints where the server can send probes, with this idle timeout for the connection.
+fn pair_with_probes(idle: Option<Duration>) -> TestResult<ConnPair> {
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .enable_nat_traversal()
+        .with_routes(SimpleFirewallRouting::new())
+        .disable_mtud_discovery();
+    let idle = idle.map(TryInto::try_into).transpose()?;
+    builder.server_transport_cfg.max_idle_timeout(idle);
+    builder.client_transport_cfg.max_idle_timeout(idle);
+    // The pause between two probes grows with this value.
+    builder
+        .server_transport_cfg
+        .initial_rtt(Duration::from_millis(333));
+    let mut pair = builder.connect();
+    // The server has no address for the client to probe, so only the server sends probes.
+    pair.add_nat_traversal_address(Client, SimpleFirewallRouting::CLIENT_FW_ADDR)?;
+    pair.drive();
+    Ok(pair)
+}
+
+/// A probe to an address off the path is an ack-eliciting packet. So the first probe after a
+/// received packet restarts the idle timeout, and a later packet on the path does not.
+#[test]
+fn a_probe_off_the_path_restarts_the_idle_timeout_and_the_next_send_does_not() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(30);
+    let mut pair = pair_with_probes(Some(idle))?;
+    let probe_at = probe_after_the_last_packet(&mut pair)?;
+
+    let ping_at = probe_at + idle / 3;
+    let (mut pinged, mut end) = (false, None);
+    while end.is_none() && pair.time < probe_at + 3 * idle {
+        if !pinged && pair.time >= ping_at {
+            pinged = true;
+            pair.ping(Server);
+        }
+        let now = timed_step(&mut pair, true);
+        while let Some(event) = pair.poll(Server) {
+            if matches!(
+                event,
+                Event::ConnectionLost {
+                    reason: ConnectionError::TimedOut
+                }
+            ) {
+                end = Some(now - probe_at);
+            }
+        }
+    }
+    assert!(pinged, "the server sent on the path before the end");
+    let end = end.expect("the connection to a silent peer ends");
+    assert!(
+        end >= idle && end < idle + Duration::from_secs(2),
+        "the connection ended {end:?} after the first probe"
+    );
+    Ok(())
+}
+
+/// A probe to an address off the path does not go out on the path. So the idle timeout of the path
+/// restarts on the first packet that does, also when a probe left before it.
+#[test]
+fn a_probe_off_the_path_does_not_count_for_the_idle_timeout_of_the_path() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(8);
+    let mut pair = pair_with_probes(None)?;
+    // A path ends by its timeout only if another path is open.
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    pair.set_path_max_idle_timeout(Server, PathId::ZERO, Some(idle))?;
+    let probe_at = probe_after_the_last_packet(&mut pair)?;
+
+    let ping_at = probe_at + idle / 2;
+    let (mut pinged_at, mut end) = (None, None);
+    while end.is_none() && pair.time < probe_at + 4 * idle {
+        if pinged_at.is_none() && pair.time >= ping_at {
+            pinged_at = Some(pair.time);
+            pair.ping_path(Server, PathId::ZERO)?;
+        }
+        let now = timed_step(&mut pair, true);
+        while let Some(event) = pair.poll(Server) {
+            if let Event::Path(PathEvent::Abandoned { id, reason }) = event {
+                assert_eq!(id, PathId::ZERO, "only this path has a timeout");
+                assert_matches!(reason, PathAbandonReason::TimedOut);
+                end = Some(now);
+            }
+        }
+    }
+    let pinged_at = pinged_at.expect("the server sent on the path before the end");
+    let end = end.expect("the silent path is abandoned") - pinged_at;
+    assert!(
+        end >= idle && end < idle + Duration::from_secs(2),
+        "the path ended {end:?} after the first packet on it"
+    );
+    Ok(())
+}
+
 /// A path that opens while the peer is silent does not start the idle timeout of the connection
 /// again. RFC 9000, section 10.1: "An endpoint also restarts its idle timer when sending an
 /// ack-eliciting packet if no other ack-eliciting packets have been sent since last receiving and
