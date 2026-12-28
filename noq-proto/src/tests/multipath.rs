@@ -20,8 +20,8 @@ use crate::{
 };
 
 use super::util::{
-    ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
-    server_config, subscribe,
+    ConnPair, MAX_MULTIPATH_PATHS, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config,
+    min_opt, server_config, subscribe,
 };
 
 const MAX_PATHS: u32 = 3;
@@ -736,6 +736,130 @@ fn no_establish_after_abandon() -> TestResult {
     );
     assert_matches!(pair.poll(Server), None);
 
+    Ok(())
+}
+
+/// A path that the peer never saw gives its id back when it is abandoned.
+///
+/// The peer answers the PATH_ABANDON as for a path that it has, so both sides drop the state of
+/// the path and allow a new id.
+#[test]
+fn a_path_that_the_peer_never_saw_gives_its_id_back() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let (client_addr, server_addr) = {
+        let routes = pair.routes.as_basic();
+        (routes.client_addr, routes.server_addr)
+    };
+    pair.routes = ManyToManyRouting::simple_symmetric([client_addr], [server_addr]).into();
+    let nobody = FourTuple::from_remote("[::9:9]:1".parse()?);
+    let cids = pair.server.known_cids();
+
+    for n in 0..2 * MAX_MULTIPATH_PATHS {
+        let path_id = pair.open_path(Client, nobody, PathStatus::Available);
+        let path_id = path_id.unwrap_or_else(|err| panic!("path {n} gets an id: {err}"));
+        pair.drive_client();
+        pair.close_path(Client, path_id, 0u8.into())?;
+        pair.drive();
+        assert_matches!(
+            pair.poll(Client),
+            Some(Event::Path(PathEvent::Abandoned { id, .. })) if id == path_id
+        );
+        assert_matches!(
+            pair.poll(Client),
+            Some(Event::Path(PathEvent::Discarded { id, .. })) if id == path_id
+        );
+        assert_matches!(pair.poll(Server), None);
+        assert_eq!(pair.server.known_cids(), cids, "path {n}: the CIDs move on");
+    }
+
+    let network_path = FourTuple::from_remote(server_addr);
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    for side in [Client, Server] {
+        assert_matches!(
+            pair.poll(side),
+            Some(Event::Path(PathEvent::Established { id })) if id == path_id
+        );
+    }
+    Ok(())
+}
+
+/// A peer can abandon each path id that it may use, and no more until the first ones are drained.
+#[test]
+fn the_ids_of_paths_that_never_opened_limit_the_abandons_of_a_peer() -> TestResult {
+    let _guard = subscribe();
+    for (more, allowed) in [(0, true), (1, false)] {
+        let mut pair = ConnPair::builder().enable_multipath().connect();
+        for id in 1..MAX_MULTIPATH_PATHS + more {
+            pair.conn_mut(Client).send_path_abandon(PathId::from(id));
+        }
+        pair.drive_client();
+        pair.advance_time();
+        pair.drive_server();
+        assert_eq!(!pair.is_closed(Server), allowed, "{more} above the limit");
+        pair.drive();
+        if !allowed {
+            assert_matches!(
+                pair.poll(Server),
+                Some(Event::ConnectionLost { reason: ConnectionError::TransportError(error) })
+                    if error.code == TransportErrorCode::PROTOCOL_VIOLATION
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The first packet of a path can arrive after its PATH_ABANDON. It opens nothing.
+///
+/// The endpoint still knows the CID of the packet, so it gives no stateless reset.
+#[test]
+fn a_packet_after_the_abandon_opens_no_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive_client();
+    let late: Vec<_> = pair.server.inbound.drain().collect();
+    assert!(
+        !late.is_empty(),
+        "the first packet of the path is on its way"
+    );
+
+    pair.close_path(Client, path_id, 0u8.into())?;
+    pair.drive_client();
+    pair.advance_time();
+    pair.drive_server();
+    pair.time += Duration::from_millis(1);
+    pair.drive_server();
+    let answers = pair.client.inbound.len();
+    let now = pair.time;
+    for (_, packet) in late {
+        pair.server.inbound.push(now, packet);
+    }
+    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+        pair.drive_server();
+    }
+
+    assert_eq!(
+        pair.client.inbound.len(),
+        answers,
+        "the late packet gets no answer"
+    );
+    assert_eq!(
+        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "a late packet is no fault"
+    );
+    assert!(
+        pair.path_status(Server, path_id).is_err(),
+        "it opens no path"
+    );
+    pair.drive();
+    assert_matches!(pair.poll(Server), None);
+    assert!(!pair.is_closed(Client) && !pair.is_closed(Server));
     Ok(())
 }
 

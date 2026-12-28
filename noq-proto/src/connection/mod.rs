@@ -608,8 +608,6 @@ impl Connection {
     /// Closes a path and sends a PATH_ABANDON frame with the passed error code.
     ///
     /// Returns [`ClosePathError::LastOpenPath`] if this is the last open path.
-    /// It does allow closing paths which have not yet been opened, as e.g. is the case
-    /// when receiving a PATH_ABANDON from the peer for a path that was never opened locally.
     pub fn close_path(
         &mut self,
         now: Instant,
@@ -684,26 +682,7 @@ impl Connection {
     /// should have happened before calling this.
     fn abandon_path(&mut self, now: Instant, path_id: PathId, reason: PathAbandonReason) {
         trace!(%path_id, ?reason, "abandoning path");
-
-        let pending_space = &mut self.spaces[SpaceId::Data].pending;
-        // Send PATH_ABANDON
-        pending_space
-            .path_abandon
-            .insert(path_id, reason.error_code());
-
-        // Remove pending NEW CIDs for this path
-        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
-        pending_space.path_status.retain(|&id| id != path_id);
-
-        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other paths)
-        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
-            for sent_packet in space.sent_packets.values_mut() {
-                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
-                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
-                    retransmits.path_status.retain(|&id| id != path_id);
-                }
-            }
-        }
+        self.abandon_path_id(path_id, reason.error_code());
 
         // We can't send anything on abandoned paths, so we set
         // tail-loss probes to zero.
@@ -717,8 +696,6 @@ impl Connection {
         debug_assert!(!self.state.is_drained()); // requirement for endpoint_events, checked in `close_path_inner`
         self.endpoint_events
             .push_back(EndpointEventInner::RetireResetToken(path_id));
-
-        self.abandoned_paths.insert(path_id);
 
         for timer in PathTimer::VALUES {
             // match for completeness
@@ -762,6 +739,49 @@ impl Connection {
             id: path_id,
             reason,
         }));
+    }
+
+    /// Abandons a path that the peer abandoned before a packet of it arrived here.
+    ///
+    /// The path has no state here, so the application gets no event. The peer still needs our
+    /// PATH_ABANDON to drop its state. A new path id is allowed once the path is drained: a peer
+    /// needs no packet per path for this, so the number of ids limits what we keep.
+    // https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-3.4-7
+    fn abandon_unopened_path(&mut self, now: Instant, path_id: PathId, error_code: VarInt) {
+        trace!(%path_id, "peer abandoned a path that never opened here");
+        self.abandon_path_id(path_id, error_code.into());
+
+        // The CIDs stay known for packets of the path that are still on their way.
+        let rtt = RttEstimator::new(self.config.initial_rtt);
+        let pto = rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::PathDrained),
+            now + 3 * pto,
+            self.qlog.with_time(now),
+        );
+    }
+
+    /// Marks the path id as abandoned and sends PATH_ABANDON for it.
+    fn abandon_path_id(&mut self, path_id: PathId, error_code: TransportErrorCode) {
+        self.abandoned_paths.insert(path_id);
+
+        let pending_space = &mut self.spaces[SpaceId::Data].pending;
+        // Send PATH_ABANDON
+        pending_space.path_abandon.insert(path_id, error_code);
+
+        // Remove pending NEW CIDs for this path
+        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
+        pending_space.path_status.retain(|&id| id != path_id);
+
+        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other paths)
+        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
+            for sent_packet in space.sent_packets.values_mut() {
+                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+                    retransmits.path_status.retain(|&id| id != path_id);
+                }
+            }
+        }
     }
 
     /// Gets the [`PathData`] for a known [`PathId`].
@@ -2590,7 +2610,15 @@ impl Connection {
                                     );
                                 }
                             }
-                            self.discard_path(path_id, now);
+                            if self.paths.contains_key(&path_id) {
+                                self.discard_path(path_id, now);
+                            } else {
+                                // See Self::abandon_unopened_path.
+                                self.set_max_path_id(
+                                    now,
+                                    self.local_max_path_id.saturating_add(1u8),
+                                );
+                            }
                         }
                     }
                 }
@@ -5349,6 +5377,20 @@ impl Connection {
                     error_code,
                 }) => {
                     span.record("path", tracing::field::display(&path_id));
+                    if self.is_multipath_negotiated() {
+                        // Ref <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-4-2>
+                        if path_id > self.local_max_path_id {
+                            return Err(TransportError::PROTOCOL_VIOLATION(
+                                "PATH_ABANDON path identifier was larger than local maximum",
+                            ));
+                        }
+                        if !self.paths.contains_key(&path_id)
+                            && !self.abandoned_paths.contains(&path_id)
+                        {
+                            self.abandon_unopened_path(now, path_id, error_code.into());
+                            continue;
+                        }
+                    }
                     match self.close_path_inner(
                         now,
                         path_id,
@@ -6848,6 +6890,12 @@ impl Connection {
         path.congestion
             .window()
             .saturating_sub(path.in_flight.bytes)
+    }
+
+    /// Sends PATH_ABANDON for a path id that no path of this side has.
+    #[cfg(test)]
+    pub(crate) fn send_path_abandon(&mut self, path_id: PathId) {
+        self.abandon_path_id(path_id, TransportErrorCode::NO_ERROR);
     }
 
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
