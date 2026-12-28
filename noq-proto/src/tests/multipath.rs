@@ -2755,6 +2755,104 @@ fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
     Ok(())
 }
 
+/// The idle timeout of each path in [`pair_with_idle_paths`].
+const PATH_IDLE: Duration = Duration::from_secs(4);
+
+/// A pair where only the idle timeout of a path ends something, with no events that wait.
+fn pair_with_idle_paths() -> ConnPair {
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery();
+    for config in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
+        config.default_path_max_idle_timeout(Some(PATH_IDLE));
+        config.max_idle_timeout = None;
+    }
+    let mut pair = builder.connect();
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    pair
+}
+
+/// Runs the pair for `time`, with the packets of both sides lost if `silent`. Returns what happened
+/// to the paths of the client.
+fn path_events_in(pair: &mut ConnPair, time: Duration, silent: bool) -> Vec<PathEvent> {
+    let end = pair.time + time;
+    while pair.time < end {
+        timed_step(pair, silent);
+    }
+    std::iter::from_fn(|| pair.poll(Client))
+        .filter_map(|event| match event {
+            Event::Path(event @ (PathEvent::Idle { .. } | PathEvent::Established { .. })) => {
+                Some(event)
+            }
+            Event::Path(event @ PathEvent::Abandoned { .. }) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The only established path stays when it is idle, also while another one opens, and the
+/// application gets one event in an idle period.
+#[test]
+fn the_only_established_path_stays_and_tells_that_it_is_idle() -> TestResult {
+    let mut pair = pair_with_idle_paths();
+    let idle = PathEvent::Idle { id: PathId::ZERO };
+    let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+    // The first send after a received packet starts the idle period. A keep-alive does the same.
+    pair.ping_path(Client, PathId::ZERO)?;
+    let opening = pair.open_path(Client, server_addr, PathStatus::Backup)?;
+    let ended = PathEvent::Abandoned {
+        id: opening,
+        reason: PathAbandonReason::TimedOut,
+    };
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(events, [idle.clone(), ended], "the peer is silent");
+
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, Some(PATH_IDLE))?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(events, [], "the same idle period");
+
+    pair.ping_path(Client, PathId::ZERO)?;
+    let events = path_events_in(&mut pair, PATH_IDLE / 2, false);
+    assert_eq!(events, [], "the peer answers");
+    pair.ping_path(Client, PathId::ZERO)?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(events, [idle], "the peer is silent again");
+    assert!(!pair.is_closed(Client), "the connection stays open");
+    Ok(())
+}
+
+/// A path that stayed while it was idle ends when another path is established, and it stays when it
+/// received a packet before that.
+#[test]
+fn an_idle_path_ends_when_another_one_is_established() -> TestResult {
+    for answers in [false, true] {
+        let mut pair = pair_with_idle_paths();
+        let first = PathId::ZERO;
+        let events = path_events_in(&mut pair, PATH_IDLE * 2, true);
+        assert_eq!(events, [PathEvent::Idle { id: first }], "{answers}");
+
+        if answers {
+            pair.ping_path(Client, first)?;
+        }
+        let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+        let second = pair.open_path(Client, server_addr, PathStatus::Backup)?;
+        let events = path_events_in(&mut pair, PATH_IDLE / 2, false);
+        let mut expected = vec![PathEvent::Established { id: second }];
+        if !answers {
+            expected.push(PathEvent::Abandoned {
+                id: first,
+                reason: PathAbandonReason::TimedOut,
+            });
+        }
+        assert_eq!(events, expected, "the first path answers: {answers}");
+    }
+    Ok(())
+}
+
 /// One step of a pair, with the packets of both sides lost if `silent`. Returns the time at which
 /// the timers of this step fired.
 fn timed_step(pair: &mut ConnPair, silent: bool) -> Instant {

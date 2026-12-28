@@ -245,9 +245,11 @@ pub(super) struct PathData {
     //
     /// Idle timeout for the path
     ///
-    /// If expired, the path will be abandoned.  This is different from the connection-wide
-    /// idle timeout which closes the connection if expired.
+    /// If expired, the path will be abandoned, unless it is the only established path.  This is
+    /// different from the connection-wide idle timeout which closes the connection if expired.
     pub(super) idle_timeout: Option<Duration>,
+    /// The start of the time that counts for [`Self::idle_timeout`].
+    pub(super) idle_since: Instant,
     /// Keep alives to send on this path
     ///
     /// There is also a connection-level keep alive configured in the
@@ -340,6 +342,7 @@ impl PathData {
             first_packet: None,
             pto_count: 0,
             idle_timeout: config.default_path_max_idle_timeout,
+            idle_since: now,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
             draining: false,
@@ -388,6 +391,7 @@ impl PathData {
             first_packet: None,
             pto_count: 0,
             idle_timeout: prev.idle_timeout,
+            idle_since: prev.idle_since,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,
             draining: false,
@@ -1074,6 +1078,18 @@ pub enum PathEvent {
         ///
         /// [`Connection::stats`]: super::Connection::stats
         path_stats: Box<PathStats>,
+    },
+    /// The only established path of the connection was idle for its idle timeout.
+    ///
+    /// The path stays open. The application can open another one, and this path is abandoned
+    /// when that one is established, unless this path is not idle any more.
+    ///
+    /// The event comes once in an idle period. This period starts at a received packet, and
+    /// again at the first ack-eliciting packet that is sent after it.
+    #[non_exhaustive]
+    Idle {
+        /// The path that is idle.
+        id: PathId,
     },
     /// The remote changed the status of the path
     ///
