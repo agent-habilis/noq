@@ -2517,15 +2517,13 @@ impl Connection {
                 Timer::PerPath(path_id, timer) => {
                     match timer {
                         PathTimer::PathIdle => {
-                            match self.close_path_inner(now, path_id, PathAbandonReason::TimedOut) {
-                                Ok(()) => {}
-                                // The last open path stays: the connection idle timeout
-                                // governs it. The timer is still armed when the other path
-                                // goes, so this is no fault.
-                                Err(ClosePathError::LastOpenPath) => {
-                                    debug!("idle timer fired on the last open path");
-                                }
-                                Err(err) => warn!(?err, "failed closing path"),
+                            // The only path of a connection stays, in the handshake and after it:
+                            // the connection idle timeout governs it. The timer of an abandoned
+                            // path can still be armed. So a refusal is no fault.
+                            if let Err(err) =
+                                self.close_path_inner(now, path_id, PathAbandonReason::TimedOut)
+                            {
+                                debug!(?err, "the idle timer fired on a path that cannot end");
                             }
                         }
 

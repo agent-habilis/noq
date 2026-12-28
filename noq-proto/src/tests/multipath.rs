@@ -10,9 +10,9 @@ use testresult::TestResult;
 use tracing::info;
 
 use crate::{
-    ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
-    Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
-    ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
+    ClientConfig, ConnectionHandle, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig,
+    FourTuple, Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus,
+    RandomConnectionIdGenerator, ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
     ClosePathError, ConnectionError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent,
@@ -2446,6 +2446,118 @@ impl tracing::Subscriber for CountsWarnings {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A client that waits for the handshake for `silence`, while the server gets nothing. The idle
+/// timeout of its paths is 1 s, and the one of the connection is `idle`.
+fn client_in_a_silent_handshake(idle: Duration, silence: Duration) -> (Pair, ConnectionHandle) {
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(1)))
+        .max_idle_timeout(Some(idle.try_into().expect("a short time")));
+    let (mut pair, client_cfg) = builder.build_pair();
+    let client = pair.begin_connect(client_cfg);
+    let end = pair.time + silence;
+    // A step does not advance the time to an idle timer.
+    while pair.time < end && (pair.blackhole_step(true, true) || pair.advance_time()) {}
+    (pair, client)
+}
+
+/// The idle timer of the path of a handshake is no fault, and it does not end the handshake: the
+/// path is the only one, and the connection idle timeout governs it.
+#[test]
+fn the_idle_timeout_of_the_path_does_not_end_a_handshake() {
+    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+    let idle = Duration::from_secs(5);
+    for (silence, ends) in [(idle * 9 / 10, false), (idle * 2, true)] {
+        let (mut pair, client) = client_in_a_silent_handshake(idle, silence);
+        let conn = pair.client_conn_mut(client);
+        let mut end = None;
+        while let Some(event) = conn.poll() {
+            end = Some(event);
+        }
+        if ends {
+            let timed_out = Event::ConnectionLost {
+                reason: ConnectionError::TimedOut,
+            };
+            assert_eq!(
+                format!("{end:?}"),
+                format!("{:?}", Some(timed_out)),
+                "after {silence:?}"
+            );
+        } else {
+            assert!(end.is_none(), "after {silence:?}: {end:?}");
+            assert!(conn.is_handshaking(), "after {silence:?}");
+        }
+    }
+    assert_eq!(
+        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the idle timer of the only path is not a fault"
+    );
+}
+
+/// The path of a handshake that took longer than its idle timeout has this timeout after the
+/// handshake: each packet that the path receives sets its timer again.
+#[test]
+fn the_path_of_a_slow_handshake_keeps_its_idle_timeout() -> TestResult {
+    let (mut pair, client) =
+        client_in_a_silent_handshake(Duration::from_secs(60), Duration::from_secs(3));
+    while pair.client_conn_mut(client).is_handshaking() {
+        assert!(pair.step() || pair.advance_time(), "the client waits");
+    }
+    pair.drive();
+    let server = pair.server.assert_accept();
+    pair.finish_connect(client, server);
+    let mut pair = ConnPair::new(pair, client, server);
+    let server_addr = pair.routes.public_server_addr();
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    let mut abandoned = None;
+    for _ in 0..20 {
+        pair.drive();
+        while let Some(event) = pair.poll(Client) {
+            if let Event::Path(PathEvent::Abandoned { id, reason }) = event {
+                abandoned = abandoned.or(Some((id, reason)));
+            }
+        }
+        if abandoned.is_some() {
+            break;
+        }
+        pair.advance_time();
+    }
+    assert_eq!(abandoned, Some((PathId::ZERO, PathAbandonReason::TimedOut)));
+    Ok(())
+}
+
+/// The idle timer of an abandoned path is no fault: the application can set the timeout before it
+/// knows that the path is abandoned.
+#[test]
+fn the_idle_timer_of_an_abandoned_path_is_not_a_warning() -> TestResult {
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+    pair.close_path(Client, path, 0u8.into())?;
+    pair.set_path_max_idle_timeout(Client, path, Some(Duration::from_nanos(1)))?;
+    pair.drive();
+    assert_eq!(
+        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the idle timer of an abandoned path is not a fault"
+    );
+    Ok(())
 }
 
 /// The idle timer of the last open path fires without a warning. Two paths carry the same idle
