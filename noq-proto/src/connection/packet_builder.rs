@@ -1,3 +1,5 @@
+use std::mem;
+
 use bytes::{BufMut, Bytes};
 use rand::RngExt;
 use tracing::{debug, trace, trace_span};
@@ -308,10 +310,9 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 conn.spaces[space_id]
                     .for_path(path_id)
                     .time_of_last_ack_eliciting_packet = Some(now);
-                if conn.path_data(path_id).permit_idle_reset {
-                    conn.reset_idle_timeout(now, space_id.kind(), path_id);
+                if mem::take(&mut conn.path_data_mut(path_id).permit_idle_reset) {
+                    conn.reset_path_idle_timeout(now, space_id.kind(), path_id);
                 }
-                conn.path_data_mut(path_id).permit_idle_reset = false;
                 conn.path_data_mut(path_id)
                     .congestion
                     .on_packet_sent(now, size, packet_number)
@@ -361,6 +362,9 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
         );
 
         conn.crypto_state.inc_sent_with_keys(self.level);
+        if self.ack_eliciting && mem::take(&mut conn.permit_idle_reset) {
+            conn.reset_idle_timeout(now, self.space.kind());
+        }
 
         let packet_len = self.buf.len() - encode_start;
         trace!(size = %packet_len, "wrote packet");

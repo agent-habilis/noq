@@ -256,13 +256,13 @@ pub(super) struct PathData {
     ///
     /// [`TransportParameters`]: crate::transport_parameters::TransportParameters
     pub(super) keep_alive: Option<Duration>,
-    /// Whether to reset the idle timer when the next ack-eliciting packet is sent.
+    /// Whether to reset the idle timer of this path when the next ack-eliciting packet is sent on
+    /// it.
     ///
-    /// Whenever we receive an authenticated packet the connection and path idle timers are
-    /// reset if a maximum idle timeout was negotiated. However on the first ack-eliciting
-    /// packet *sent* after this the idle timer also needs to be reset to avoid the idle
-    /// timer firing while the sent packet is in-fight. See
-    /// <https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1>.
+    /// An authenticated packet on this path resets the timer. The first ack-eliciting packet that
+    /// we *send* on it after that resets the timer too, so that it does not fire while that packet
+    /// is in flight. The connection has its own timer and its own flag,
+    /// [`Connection::permit_idle_reset`](super::Connection).
     pub(super) permit_idle_reset: bool,
 
     /// Whether we're currently draining the path after having abandoned it.
