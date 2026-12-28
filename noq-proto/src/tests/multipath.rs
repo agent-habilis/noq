@@ -1,6 +1,6 @@
 //! Tests for multipath
 
-use std::net::SocketAddr;
+use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
@@ -2529,10 +2529,14 @@ fn timed_step(pair: &mut ConnPair, silent: bool) -> Instant {
     now
 }
 
-/// The time from the last packet of the server to the end of the connection at the client. In the
-/// middle of the idle timeout the client opens a second path. From then on the server answers for
-/// `answers_for`, and it is silent before and after that.
-fn idle_end_with_a_new_path(idle: Duration, answers_for: Duration) -> TestResult<Duration> {
+/// A path that opens while the peer is silent does not start the idle timeout of the connection
+/// again. RFC 9000, section 10.1: "An endpoint also restarts its idle timer when sending an
+/// ack-eliciting packet if no other ack-eliciting packets have been sent since last receiving and
+/// processing a packet."
+#[test]
+fn a_new_path_does_not_restart_the_idle_timeout_of_a_silent_peer() -> TestResult {
+    let _guard = subscribe();
+    let idle = Duration::from_secs(30);
     let mut builder = ConnPair::builder()
         .enable_multipath()
         .disable_mtud_discovery();
@@ -2546,18 +2550,16 @@ fn idle_end_with_a_new_path(idle: Duration, answers_for: Duration) -> TestResult
     pair.drive();
     while pair.poll(Client).is_some() {}
 
-    let start = pair.time;
-    let open_at = start + idle / 2;
-    let mut opened_at = None;
+    let pinged_at = pair.time;
     pair.ping(Client);
-    while pair.time < start + 4 * idle {
-        if opened_at.is_none() && pair.time >= open_at {
-            opened_at = Some(pair.time);
+    let (mut opened, mut end) = (false, None);
+    while end.is_none() && pair.time < pinged_at + 4 * idle {
+        if !opened && pair.time >= pinged_at + idle / 2 {
+            opened = true;
             let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
             pair.open_path(Client, network_path, PathStatus::Available)?;
         }
-        let silent = opened_at.is_none_or(|at| pair.time >= at + answers_for);
-        let now = timed_step(&mut pair, silent);
+        let now = timed_step(&mut pair, true);
         while let Some(event) = pair.poll(Client) {
             if matches!(
                 event,
@@ -2565,40 +2567,76 @@ fn idle_end_with_a_new_path(idle: Duration, answers_for: Duration) -> TestResult
                     reason: ConnectionError::TimedOut
                 }
             ) {
-                assert!(opened_at.is_some(), "the second path opened before the end");
-                return Ok(now - start);
+                end = Some(now - pinged_at);
             }
         }
     }
-    panic!("the connection to a silent peer did not end");
-}
-
-/// A path that opens while the peer is silent does not start the idle timeout of the connection
-/// again. RFC 9000, section 10.1: "An endpoint also restarts its idle timer when sending an
-/// ack-eliciting packet if no other ack-eliciting packets have been sent since last receiving and
-/// processing a packet."
-#[test]
-fn a_new_path_does_not_restart_the_idle_timeout_of_a_silent_peer() -> TestResult {
-    let _guard = subscribe();
-    let idle = Duration::from_secs(30);
-    let end = idle_end_with_a_new_path(idle, Duration::ZERO)?;
+    assert!(opened, "the second path opened before the end");
+    let end = end.expect("the connection to a silent peer ends");
     assert!(
         end >= idle && end < idle + Duration::from_secs(2),
-        "the connection ended {end:?} after the last packet of the peer"
+        "the connection ended {end:?} after the ping that had no answer"
     );
     Ok(())
 }
 
-/// A peer that answers on the new path restarts the idle timeout: the connection ends one timeout
-/// after the last answer, not one timeout after the old path went silent.
+/// A packet on any path restarts the idle timeout of the connection. The first path is dead here,
+/// so the last packet of the server comes on the second one.
 #[test]
-fn an_answer_on_a_new_path_restarts_the_idle_timeout() -> TestResult {
+fn a_packet_on_a_second_path_restarts_the_idle_timeout() -> TestResult {
     let _guard = subscribe();
     let idle = Duration::from_secs(30);
-    let end = idle_end_with_a_new_path(idle, Duration::from_secs(5))?;
+    let addr =
+        |last: u16, port| SocketAddr::new(Ipv6Addr::new(1, 0, 0, 0, 0, 0, 0, last).into(), port);
+    let (clients, servers) = (
+        [addr(1, 44433), addr(2, 44433)],
+        [addr(3, 4433), addr(4, 4433)],
+    );
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .with_routes(ManyToManyRouting::simple_symmetric(clients, servers))
+        .disable_mtud_discovery();
+    builder
+        .server_transport_cfg
+        .max_idle_timeout(Some(idle.try_into()?));
+    builder
+        .client_transport_cfg
+        .max_idle_timeout(Some(idle.try_into()?));
+    let mut pair = builder.connect();
+    let network_path = FourTuple::from_remote(servers[1]);
+    let path = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    pair.routes = ManyToManyRouting::simple_symmetric([clients[1]], [servers[1]]).into();
+
+    pair.time += idle / 3;
+    let received = pair.stats(Client).udp_rx.datagrams;
+    let sent_at = pair.time;
+    pair.ping_path(Server, path)?;
+    let mut last_packet = sent_at;
+    while pair.stats(Client).udp_rx.datagrams == received {
+        assert!(pair.time < sent_at + idle / 3, "the ping came");
+        last_packet = timed_step(&mut pair, false);
+    }
+
+    let mut end = None;
+    while end.is_none() && pair.time < last_packet + 3 * idle {
+        let now = timed_step(&mut pair, true);
+        while let Some(event) = pair.poll(Client) {
+            if matches!(
+                event,
+                Event::ConnectionLost {
+                    reason: ConnectionError::TimedOut
+                }
+            ) {
+                end = Some(now - last_packet);
+            }
+        }
+    }
+    let end = end.expect("the connection to a silent peer ends");
     assert!(
-        end >= idle + idle / 2,
-        "the connection ended {end:?} after the start, and the peer answered on the new path"
+        end >= idle && end < idle + Duration::from_secs(2),
+        "the connection ended {end:?} after the last packet of the peer"
     );
     Ok(())
 }
