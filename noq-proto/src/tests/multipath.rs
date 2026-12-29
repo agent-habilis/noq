@@ -810,6 +810,30 @@ fn the_ids_of_paths_that_never_opened_limit_the_abandons_of_a_peer() -> TestResu
     Ok(())
 }
 
+/// The endpoint forgets the reset token of a path that the peer abandoned, also if the path never
+/// opened here.
+#[test]
+fn a_path_that_never_opened_leaves_no_reset_token() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.drive();
+    let before = pair.server.known_reset_tokens();
+    let ended = PathId::from(1u8);
+    let now = pair.time;
+    pair.conn_mut(Client).rotate_local_cid(ended, 1, now);
+    pair.drive();
+    assert_eq!(
+        pair.server.known_reset_tokens(),
+        before + 1,
+        "the path has a token"
+    );
+
+    pair.conn_mut(Client).send_path_abandon(ended);
+    pair.drive();
+    assert_eq!(pair.server.known_reset_tokens(), before);
+    Ok(())
+}
+
 /// The paths of the client after path 1 ended and the server set its limit again before the drain of
 /// that path ended.
 fn paths_after_one_ended(opened: bool) -> TestResult<Vec<PathId>> {

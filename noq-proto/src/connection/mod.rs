@@ -727,10 +727,6 @@ impl Connection {
         // Note: remote CIDs are NOT removed here. They are removed when the PATH_ABANDON
         // frame is actually written to a packet (in populate_packet). This allows sending
         // PATH_ABANDON on the abandoned path itself when no other path exists (#509).
-        debug_assert!(!self.state.is_drained()); // requirement for endpoint_events, checked in `close_path_inner`
-        self.endpoint_events
-            .push_back(EndpointEventInner::RetireResetToken(path_id));
-
         for timer in PathTimer::VALUES {
             // match for completeness
             let keep_timer = match timer {
@@ -795,9 +791,13 @@ impl Connection {
         );
     }
 
-    /// Marks the path id as abandoned and sends PATH_ABANDON for it.
+    /// Marks the path id as abandoned, sends PATH_ABANDON for it and retires its reset token.
     fn abandon_path_id(&mut self, path_id: PathId, error_code: TransportErrorCode) {
         self.abandoned_paths.insert(path_id);
+
+        debug_assert!(!self.state.is_drained()); // requirement for endpoint_events: a drained connection abandons no path
+        self.endpoint_events
+            .push_back(EndpointEventInner::RetireResetToken(path_id));
 
         let pending_space = &mut self.spaces[SpaceId::Data].pending;
         // Send PATH_ABANDON
@@ -6997,15 +6997,15 @@ impl Connection {
     /// Instruct the peer to replace previously issued CIDs by sending a NEW_CONNECTION_ID frame
     /// with updated `retire_prior_to` field set to `v`
     #[cfg(test)]
-    pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
+    pub(crate) fn rotate_local_cid(&mut self, path_id: PathId, v: u64, now: Instant) {
         let n = self
             .local_cid_state
-            .get_mut(&PathId::ZERO)
+            .get_mut(&path_id)
             .unwrap()
             .assign_retire_seq(v);
         debug_assert!(!self.state.is_drained()); // requirement for endpoint_events
         self.endpoint_events
-            .push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
+            .push_back(EndpointEventInner::NeedIdentifiers(path_id, now, n));
     }
 
     /// Check the current active remote CID sequence for `PathId::ZERO`
