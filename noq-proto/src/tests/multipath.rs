@@ -3011,25 +3011,34 @@ fn a_path_that_opens_and_ends_starts_no_new_idle_period() -> TestResult {
     Ok(())
 }
 
-/// The time from the last packet of the client to the idle event of the server, when the client
-/// moves two times and the server cannot validate its new addresses.
-fn idle_event_after_a_failed_migration(set_the_timeout_again: bool) -> TestResult<Duration> {
+/// The time from a packet of the client to the next send of the server in
+/// [`pair_after_a_failed_migration`].
+const BEFORE_THE_SEND: Duration = Duration::from_millis(20);
+
+/// A pair whose client moved two times and is silent since the returned time. The server cannot
+/// validate the last address and gives it up, after `in_the_migration` ran.
+fn pair_after_a_failed_migration(
+    in_the_migration: impl FnOnce(&mut ConnPair) -> TestResult,
+) -> TestResult<(ConnPair, Instant)> {
     let mut pair = pair_with_idle_paths();
     let path = PathId::ZERO;
     let mut last_packet = pair.time;
+    let stream = pair.streams(Client).open(Dir::Uni).expect("a stream");
     for moves in [true, true, false] {
         if moves {
             pair.routes.as_basic_mut().passive_migration(Client);
         }
-        pair.ping_path(Client, path)?;
+        // The server can send 3 times as many bytes as it received from an address with no proof.
+        pair.send_stream(Client, stream).write(&[0; 1000])?;
         pair.drive_client();
         pair.drive_server();
         pair.client.inbound.clear();
         last_packet = pair.time;
-        pair.time += Duration::from_millis(20);
+        pair.time += BEFORE_THE_SEND;
     }
     while pair.poll(Server).is_some() {}
     let moved = pair.network_path(Server, path)?;
+    in_the_migration(&mut pair)?;
 
     let end = last_packet + PATH_IDLE / 2;
     while pair.time < end {
@@ -3040,16 +3049,24 @@ fn idle_event_after_a_failed_migration(set_the_timeout_again: bool) -> TestResul
         moved,
         "the server gave the last address up"
     );
-    if set_the_timeout_again {
-        pair.set_path_max_idle_timeout(Server, path, Some(PATH_IDLE))?;
-    }
+    Ok((pair, last_packet))
+}
+
+/// The time from the last packet of the client to the idle event of the server, when a migration
+/// fails and `then` runs.
+fn idle_event_after_a_failed_migration(
+    then: impl FnOnce(&mut ConnPair) -> TestResult,
+) -> TestResult<Duration> {
+    let (mut pair, last_packet) = pair_after_a_failed_migration(|_| Ok(()))?;
+    then(&mut pair)?;
+    let end = pair.time + PATH_IDLE * 2;
     loop {
         let now = pair.time;
         pair.blackhole_step(true, true);
         if let Some(Event::Path(PathEvent::Idle { .. })) = pair.poll(Server) {
             return Ok(now - last_packet);
         }
-        assert!(pair.time < end + PATH_IDLE, "the path gets idle");
+        assert!(pair.time < end, "the path gets idle");
         pair.advance_time();
     }
 }
@@ -3058,10 +3075,106 @@ fn idle_event_after_a_failed_migration(set_the_timeout_again: bool) -> TestResul
 /// change it.
 #[test]
 fn a_migration_that_fails_keeps_the_idle_period() -> TestResult {
+    let _guard = subscribe();
+    let path = PathId::ZERO;
+    // The last packet starts a period, and only the first send after it restarts that period.
+    let idle_event = BEFORE_THE_SEND + PATH_IDLE;
+    assert_eq!(idle_event_after_a_failed_migration(|_| Ok(()))?, idle_event);
     assert_eq!(
-        idle_event_after_a_failed_migration(true)?,
-        idle_event_after_a_failed_migration(false)?,
+        idle_event_after_a_failed_migration(|pair| {
+            pair.set_path_max_idle_timeout(Server, path, Some(PATH_IDLE))?;
+            Ok(())
+        })?,
+        idle_event,
         "the same timeout, set again, moved the idle event"
+    );
+    Ok(())
+}
+
+/// What the server knows of a path ID: its own status, the status of the client, the idle timeout
+/// and the keep-alive interval.
+type PathIdSettings = (
+    PathStatus,
+    Option<PathStatus>,
+    Option<Duration>,
+    Option<Duration>,
+);
+
+/// The settings that [`set_the_path_id`] makes.
+const PATH_ID_SETTINGS: PathIdSettings = (
+    PathStatus::Backup,
+    Some(PathStatus::Backup),
+    Some(Duration::from_secs(9)),
+    Some(Duration::from_secs(7)),
+);
+
+fn set_the_path_id(pair: &mut ConnPair, path: PathId) -> TestResult {
+    let (status, _, idle_timeout, keep_alive) = PATH_ID_SETTINGS;
+    pair.set_path_status(Server, path, status)?;
+    pair.set_path_max_idle_timeout(Server, path, idle_timeout)?;
+    pair.set_path_keep_alive_interval(Server, path, keep_alive)?;
+    Ok(())
+}
+
+fn path_id_settings(pair: &mut ConnPair, path: PathId) -> TestResult<PathIdSettings> {
+    Ok((
+        pair.path_status(Server, path)?,
+        pair.remote_path_status(Server, path),
+        pair.set_path_max_idle_timeout(Server, path, None)?,
+        pair.set_path_keep_alive_interval(Server, path, None)?,
+    ))
+}
+
+/// The settings belong to the path ID: a migration to another address does not change them.
+#[test]
+fn a_migration_keeps_the_settings_of_the_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_idle_paths();
+    let path = PathId::ZERO;
+    set_the_path_id(&mut pair, path)?;
+    pair.set_path_status(Client, path, PathStatus::Backup)?;
+    pair.drive();
+    let before = pair.network_path(Server, path)?;
+
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.ping_path(Client, path)?;
+    pair.drive_bounded(200);
+    assert_ne!(pair.network_path(Server, path)?, before, "the path moved");
+    assert_eq!(path_id_settings(&mut pair, path)?, PATH_ID_SETTINGS);
+    Ok(())
+}
+
+/// Settings that the application makes while a migration is in work stay when the migration fails.
+#[test]
+fn a_migration_that_fails_keeps_the_settings_of_the_path() -> TestResult {
+    let _guard = subscribe();
+    let path = PathId::ZERO;
+    let (mut pair, _) = pair_after_a_failed_migration(|pair| set_the_path_id(pair, path))?;
+    let (status, _, idle_timeout, keep_alive) = path_id_settings(&mut pair, path)?;
+    let (own, _, idle, keep) = PATH_ID_SETTINGS;
+    assert_eq!((status, idle_timeout, keep_alive), (own, idle, keep));
+    Ok(())
+}
+
+/// The peer hears of a new status also after a migration.
+#[test]
+fn a_status_that_is_set_after_a_migration_reaches_the_peer() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_idle_paths();
+    let path = PathId::ZERO;
+    for status in [PathStatus::Backup, PathStatus::Available] {
+        pair.set_path_status(Server, path, status)?;
+        pair.drive_bounded(200);
+    }
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.ping_path(Client, path)?;
+    pair.drive_bounded(200);
+
+    pair.set_path_status(Server, path, PathStatus::Backup)?;
+    pair.drive_bounded(200);
+    assert_eq!(
+        pair.remote_path_status(Client, path),
+        Some(PathStatus::Backup)
     );
     Ok(())
 }

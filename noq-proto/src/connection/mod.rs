@@ -213,7 +213,7 @@ pub struct Connection {
     /// An authenticated packet on any path resets this timer. After it, only the first
     /// ack-eliciting packet that we send resets the timer again, whichever path carries it. See
     /// <https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1>. The timer of a path has its own
-    /// flag, [`PathData::permit_idle_reset`].
+    /// flag, [`PathState::permit_idle_reset`].
     permit_idle_reset: bool,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
@@ -384,11 +384,11 @@ impl Connection {
             local_cid_state,
             paths: BTreeMap::from_iter([(
                 PathId::ZERO,
-                PathState {
-                    data: PathData::new(network_path, allow_mtud, None, 0, now, &config),
-                    prev: None,
-                    idle: IdlePeriod::new(now),
-                },
+                PathState::new(
+                    PathData::new(network_path, allow_mtud, None, 0, now, &config),
+                    now,
+                    &config,
+                ),
             )]),
             path_generation_counter: 0,
             allow_mtud,
@@ -702,7 +702,7 @@ impl Connection {
             let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
             if self.timers.get(timer).is_none()
                 && let Some(path) = self.paths.get(&path_id)
-                && let Some(timeout) = path.data.idle_timeout
+                && let Some(timeout) = path.idle_timeout
                 && let Some(deadline) = path.idle.deadline(timeout)
             {
                 self.timers.set(timer, deadline, self.qlog.with_time(now));
@@ -823,8 +823,16 @@ impl Connection {
     /// Will panic if the path_id does not reference any known path.
     #[track_caller]
     fn path_data(&self, path_id: PathId) -> &PathData {
-        if let Some(data) = self.paths.get(&path_id) {
-            &data.data
+        &self.path_state(path_id).data
+    }
+
+    /// Gets the [`PathState`] for a known [`PathId`].
+    ///
+    /// Will panic if the path_id does not reference any known path.
+    #[track_caller]
+    fn path_state(&self, path_id: PathId) -> &PathState {
+        if let Some(path) = self.paths.get(&path_id) {
+            path
         } else {
             panic!(
                 "unknown path: {path_id}, currently known paths: {:?}",
@@ -838,7 +846,15 @@ impl Connection {
     /// Will panic if the path_id does not reference any known path.
     #[track_caller]
     fn path_data_mut(&mut self, path_id: PathId) -> &mut PathData {
-        &mut self.paths.get_mut(&path_id).expect("known path").data
+        &mut self.path_state_mut(path_id).data
+    }
+
+    /// Gets the [`PathState`] for a known [`PathId`].
+    ///
+    /// Will panic if the path_id does not reference any known path.
+    #[track_caller]
+    fn path_state_mut(&mut self, path_id: PathId) -> &mut PathState {
+        self.paths.get_mut(&path_id).expect("known path")
     }
 
     /// Gets a reference to the [`PathData`] for a [`PathId`]
@@ -862,8 +878,9 @@ impl Connection {
 
     /// Gets the local [`PathStatus`] for a known [`PathId`]
     pub fn path_status(&self, path_id: PathId) -> Result<PathStatus, ClosedPath> {
-        self.path(path_id)
-            .map(PathData::local_status)
+        self.paths
+            .get(&path_id)
+            .map(PathState::local_status)
             .ok_or(ClosedPath { _private: () })
     }
 
@@ -886,7 +903,8 @@ impl Connection {
             return Err(SetPathStatusError::MultipathNotNegotiated);
         }
         let path = self
-            .path_mut(path_id)
+            .paths
+            .get_mut(&path_id)
             .ok_or(SetPathStatusError::ClosedPath)?;
         let prev = match path.status.local_update(status) {
             Some(prev) => {
@@ -906,7 +924,7 @@ impl Connection {
     //    this as an API, but for now it allows me to write a test easily.
     // TODO(flub): Technically this should be a Result<Option<PathSTatus>>?
     pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatus> {
-        self.path(path_id).and_then(|path| path.remote_status())
+        self.paths.get(&path_id).and_then(PathState::remote_status)
     }
 
     /// Sets the max_idle_timeout for a specific path.
@@ -927,7 +945,7 @@ impl Connection {
             .paths
             .get_mut(&path_id)
             .ok_or(ClosedPath { _private: () })?;
-        let prev = mem::replace(&mut path.data.idle_timeout, timeout);
+        let prev = mem::replace(&mut path.idle_timeout, timeout);
         let deadline = timeout.and_then(|timeout| path.idle.deadline(timeout));
 
         // Adjust the PathIdle timer, accounting for already-elapsed idle time.
@@ -963,7 +981,7 @@ impl Connection {
             .paths
             .get_mut(&path_id)
             .ok_or(ClosedPath { _private: () })?;
-        Ok(mem::replace(&mut path.data.keep_alive, interval))
+        Ok(mem::replace(&mut path.keep_alive, interval))
     }
 
     /// Find an open, validated path that's on the same network path as the given network path.
@@ -984,7 +1002,7 @@ impl Connection {
         // matheus23: Perhaps looking at !self.abandoned_paths.contains(path_id) is enough, given keep-alives?
     }
 
-    /// Creates the [`PathData`] for a new [`PathId`].
+    /// Creates the [`PathState`] for a new [`PathId`].
     ///
     /// Called for incoming packets as well as when opening a new path locally.
     fn create_path(
@@ -993,14 +1011,14 @@ impl Connection {
         network_path: FourTuple,
         now: Instant,
         pn: Option<u64>,
-    ) -> &mut PathData {
+    ) -> &mut PathState {
         let valid_path = self.find_validated_path_on_network_path(network_path);
         let validated = valid_path.is_some();
         let initial_rtt = valid_path.map(|(_, path)| path.data.rtt.conservative());
         let vacant_entry = match self.paths.entry(path_id) {
             btree_map::Entry::Vacant(vacant_entry) => vacant_entry,
             btree_map::Entry::Occupied(occupied_entry) => {
-                return &mut occupied_entry.into_mut().data;
+                return occupied_entry.into_mut();
             }
         };
 
@@ -1036,11 +1054,7 @@ impl Connection {
             .address_discovery_role
             .should_report(&self.peer_params.address_discovery_role);
 
-        let path = vacant_entry.insert(PathState {
-            data,
-            prev: None,
-            idle: IdlePeriod::new(now),
-        });
+        let path = vacant_entry.insert(PathState::new(data, now, &self.config));
 
         let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
         if let Some(pn) = pn {
@@ -1064,7 +1078,7 @@ impl Connection {
             // soon. It is up to the remote to handle this situation.
         }
 
-        &mut path.data
+        path
     }
 
     /// Returns packets to transmit
@@ -1214,7 +1228,7 @@ impl Connection {
             self.remote_cids.contains_key(path_id)
                 && !self.abandoned_paths.contains(path_id)
                 && path.data.validated
-                && path.data.local_status() == PathStatus::Available
+                && path.local_status() == PathStatus::Available
         });
 
         // Such a space is able to send SpaceKind::Data frames.
@@ -1227,9 +1241,9 @@ impl Connection {
         let is_handshaking = self.is_handshaking();
         let has_cids = self.remote_cids.contains_key(&path_id);
         let is_abandoned = self.abandoned_paths.contains(&path_id);
-        let path_data = self.path_data(path_id);
-        let validated = path_data.validated;
-        let status = path_data.local_status();
+        let path = self.path_state(path_id);
+        let validated = path.data.validated;
+        let status = path.local_status();
 
         // This is the core packet scheduling, whether this space ID may send
         // SpaceKind::Data frames.
@@ -3627,14 +3641,15 @@ impl Connection {
     ///
     /// This is the next time a tail-loss probe should be sent.
     fn pto_time_and_space(&mut self, now: Instant, path_id: PathId) -> Option<(Instant, SpaceId)> {
-        let path = self.path(path_id)?;
+        let path_state = self.paths.get(&path_id)?;
+        let path = &path_state.data;
         let pto_count = path.pto_count;
 
         // Cap the maximum interval between two tail-loss probes.
         let max_interval = if path.rtt.get() > SLOW_RTT_THRESHOLD {
             // For slow links we want to increase the interval beyond 2s.
             (path.rtt.get() * 3) / 2
-        } else if let Some(idle) = path.idle_timeout.or(self.idle_timeout)
+        } else if let Some(idle) = path_state.idle_timeout.or(self.idle_timeout)
             && idle <= MIN_IDLE_FOR_FAST_PTO
         {
             // If the idle timeout is relatively low, cap at 1s so we get plenty of retries
@@ -3805,7 +3820,7 @@ impl Connection {
                 .filter(|path_id| !self.abandoned_paths.contains(path_id))
         };
         let mut carrying = open()
-            .filter(|path_id| self.path_data(*path_id).local_status() != PathStatus::Backup)
+            .filter(|path_id| self.path_state(*path_id).local_status() != PathStatus::Backup)
             .peekable();
         if carrying.peek().is_some() {
             self.max_pto_over_paths(space, carrying)
@@ -3874,7 +3889,7 @@ impl Connection {
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
         self.reset_path_idle_timeout(now, space_id, path_id);
-        self.path_data_mut(path_id).permit_idle_reset = true;
+        self.path_state_mut(path_id).permit_idle_reset = true;
 
         // Do not process ECN for off-path packets. If this is a migration we'll get ECN
         // back once we've migrated.
@@ -3956,7 +3971,7 @@ impl Connection {
     /// Resets the idle timer of one path
     fn reset_path_idle_timeout(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
         let idle = IdlePeriod::new(now);
-        if let Some(timeout) = self.path_data(path_id).idle_timeout {
+        if let Some(timeout) = self.path_state(path_id).idle_timeout {
             let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
             let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
             match idle.deadline(dt) {
@@ -3985,7 +4000,7 @@ impl Connection {
             );
         }
 
-        if let Some(interval) = self.path_data(path_id).keep_alive {
+        if let Some(interval) = self.path_state(path_id).keep_alive {
             self.timers.set_or_stop(
                 Timer::PerPath(path_id, PathTimer::PathKeepAlive),
                 now.checked_add(interval),
@@ -5999,7 +6014,7 @@ impl Connection {
             if attempt_to_recover {
                 recoverable_paths.push((*path_id, remote));
             } else {
-                non_recoverable_paths.push((*path_id, remote, path.data.local_status()))
+                non_recoverable_paths.push((*path_id, remote, path.local_status()))
             }
         }
 
@@ -6469,7 +6484,7 @@ impl Connection {
             let Some(path_id) = space.pending.path_status.pop_first() else {
                 break;
             };
-            let Some(path) = self.paths.get(&path_id).map(|path_state| &path_state.data) else {
+            let Some(path) = self.paths.get(&path_id) else {
                 trace!(%path_id, "discarding queued path status for unknown path");
                 continue;
             };
@@ -7171,7 +7186,7 @@ impl Connection {
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
         if let Some(path) = self.paths.get_mut(&path_id) {
-            path.data.status.remote_update(status, status_seq_no);
+            path.status.remote_update(status, status_seq_no);
         } else {
             debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
         }

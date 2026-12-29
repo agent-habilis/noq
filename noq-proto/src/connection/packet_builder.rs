@@ -310,7 +310,7 @@ impl<'a, 'b> PacketBuilder<'a, 'b> {
                 conn.spaces[space_id]
                     .for_path(path_id)
                     .time_of_last_ack_eliciting_packet = Some(now);
-                if mem::take(&mut conn.path_data_mut(path_id).permit_idle_reset) {
+                if mem::take(&mut conn.path_state_mut(path_id).permit_idle_reset) {
                     conn.reset_path_idle_timeout(now, space_id.kind(), path_id);
                 }
                 conn.path_data_mut(path_id)

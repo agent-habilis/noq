@@ -108,11 +108,58 @@ impl<T: Into<u32>> From<T> for PathId {
 pub(super) struct PathState {
     pub(super) data: PathData,
     pub(super) prev: Option<(ConnectionId, PathData)>,
-    /// The idle period of the path ID. A migration does not change it.
+
+    //
+    // What belongs to the path ID. A migration does not change it, also when it fails.
+    //
+    /// The QUIC-MULTIPATH path status
+    pub(super) status: PathStatusState,
+    /// Idle timeout for the path
+    ///
+    /// If expired, the path will be abandoned, unless it is the only established path.  This is
+    /// different from the connection-wide idle timeout which closes the connection if expired.
+    pub(super) idle_timeout: Option<Duration>,
+    /// Keep alives to send on this path
+    ///
+    /// There is also a connection-level keep alive configured in the
+    /// [`TransportParameters`].  This triggers activity on any path which can keep the
+    /// connection alive.
+    ///
+    /// [`TransportParameters`]: crate::transport_parameters::TransportParameters
+    pub(super) keep_alive: Option<Duration>,
+    /// The idle period of the path.
     pub(super) idle: IdlePeriod,
+    /// Whether to reset the idle timer of this path when the next ack-eliciting packet is sent on
+    /// it.
+    ///
+    /// An authenticated packet on this path resets the timer. The first ack-eliciting packet that
+    /// we *send* on it after that resets the timer too, so that it does not fire while that packet
+    /// is in flight. The connection has its own timer and its own flag,
+    /// [`Connection::permit_idle_reset`](super::Connection).
+    pub(super) permit_idle_reset: bool,
 }
 
 impl PathState {
+    pub(super) fn new(data: PathData, now: Instant, config: &TransportConfig) -> Self {
+        Self {
+            data,
+            prev: None,
+            status: PathStatusState::default(),
+            idle_timeout: config.default_path_max_idle_timeout,
+            keep_alive: config.default_path_keep_alive_interval,
+            idle: IdlePeriod::new(now),
+            permit_idle_reset: true,
+        }
+    }
+
+    pub(super) fn remote_status(&self) -> Option<PathStatus> {
+        self.status.remote_status.map(|(_seq, status)| status)
+    }
+
+    pub(super) fn local_status(&self) -> PathStatus {
+        self.status.local_status
+    }
+
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
     pub(super) fn remove_in_flight(&mut self, packet: &SentPacket) {
         // Visit known paths from newest to oldest to find the one `pn` was sent on
@@ -127,7 +174,7 @@ impl PathState {
     }
 }
 
-/// The time that counts for [`PathData::idle_timeout`].
+/// The time that counts for [`PathState::idle_timeout`].
 #[derive(Debug)]
 pub(super) struct IdlePeriod {
     pub(super) since: Instant,
@@ -247,8 +294,6 @@ pub(super) struct PathData {
     pub(super) pending: PathRetransmits,
     /// Observed address frame with the largest sequence number received from the peer on this path.
     pub(super) last_observed_addr_report: Option<ObservedAddr>,
-    /// The QUIC-MULTIPATH path status
-    pub(super) status: PathStatusState,
     /// Number of the first packet sent on this path
     ///
     /// With RFC9000 §9 style migration (i.e. not multipath) the PathId does not change and
@@ -264,31 +309,6 @@ pub(super) struct PathData {
     ///
     /// [`LossDetection`]: super::timer::PathTimer::LossDetection
     pub(super) pto_count: u32,
-
-    //
-    // Per-path idle & keep alive
-    //
-    /// Idle timeout for the path
-    ///
-    /// If expired, the path will be abandoned, unless it is the only established path.  This is
-    /// different from the connection-wide idle timeout which closes the connection if expired.
-    pub(super) idle_timeout: Option<Duration>,
-    /// Keep alives to send on this path
-    ///
-    /// There is also a connection-level keep alive configured in the
-    /// [`TransportParameters`].  This triggers activity on any path which can keep the
-    /// connection alive.
-    ///
-    /// [`TransportParameters`]: crate::transport_parameters::TransportParameters
-    pub(super) keep_alive: Option<Duration>,
-    /// Whether to reset the idle timer of this path when the next ack-eliciting packet is sent on
-    /// it.
-    ///
-    /// An authenticated packet on this path resets the timer. The first ack-eliciting packet that
-    /// we *send* on it after that resets the timer too, so that it does not fire while that packet
-    /// is in flight. The connection has its own timer and its own flag,
-    /// [`Connection::permit_idle_reset`](super::Connection).
-    pub(super) permit_idle_reset: bool,
 
     /// Snapshot of the qlog recovery metrics
     #[cfg(feature = "qlog")]
@@ -353,12 +373,8 @@ impl PathData {
             in_flight: InFlight::new(),
             pending: PathRetransmits::default(),
             last_observed_addr_report: None,
-            status: Default::default(),
             first_packet: None,
             pto_count: 0,
-            idle_timeout: config.default_path_max_idle_timeout,
-            keep_alive: config.default_path_keep_alive_interval,
-            permit_idle_reset: true,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
@@ -400,12 +416,8 @@ impl PathData {
             in_flight: InFlight::new(),
             pending: PathRetransmits::default(),
             last_observed_addr_report: None,
-            status: prev.status.clone(),
             first_packet: None,
             pto_count: 0,
-            idle_timeout: prev.idle_timeout,
-            keep_alive: prev.keep_alive,
-            permit_idle_reset: true,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
@@ -658,14 +670,6 @@ impl PathData {
                 Some(addr)
             }
         }
-    }
-
-    pub(crate) fn remote_status(&self) -> Option<PathStatus> {
-        self.status.remote_status.map(|(_seq, status)| status)
-    }
-
-    pub(crate) fn local_status(&self) -> PathStatus {
-        self.status.local_status
     }
 
     /// Tag uniquely identifying a path in a connection.
