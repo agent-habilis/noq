@@ -11,7 +11,7 @@ use tracing::info;
 
 use crate::{
     ClientConfig, ConnectionHandle, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig,
-    FourTuple, Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus,
+    FourTuple, IdleTimeout, Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus,
     RandomConnectionIdGenerator, ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
@@ -2982,6 +2982,12 @@ const PATH_IDLE: Duration = Duration::from_secs(4);
 
 /// A pair where only the idle timeout of a path ends something, with no events that wait.
 fn pair_with_idle_paths() -> ConnPair {
+    pair_with_idle_timeouts(None)
+}
+
+/// A pair with the idle timeout [`PATH_IDLE`] for each path and `connection` for the connection,
+/// with no events that wait.
+fn pair_with_idle_timeouts(connection: Option<IdleTimeout>) -> ConnPair {
     let mut builder = ConnPair::builder()
         .enable_multipath()
         .disable_mtud_discovery();
@@ -2990,7 +2996,7 @@ fn pair_with_idle_paths() -> ConnPair {
         &mut builder.client_transport_cfg,
     ] {
         config.default_path_max_idle_timeout(Some(PATH_IDLE));
-        config.max_idle_timeout = None;
+        config.max_idle_timeout(connection);
     }
     let mut pair = builder.connect();
     pair.drive();
@@ -3044,6 +3050,42 @@ fn the_only_established_path_stays_and_tells_that_it_is_idle() -> TestResult {
     let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
     assert_eq!(events, [idle], "the peer is silent again");
     assert!(!pair.is_closed(Client), "the connection stays open");
+    Ok(())
+}
+
+/// The only path stays when it is idle, and it does not hold the connection: a connection to a
+/// silent peer ends at its own idle timeout, also when a path opens in that time.
+#[test]
+fn a_connection_with_an_idle_only_path_ends_at_its_own_idle_timeout() -> TestResult {
+    let idle = PATH_IDLE * 3;
+    let mut pair = pair_with_idle_timeouts(Some(idle.try_into()?));
+    // The first send after a received packet starts both idle periods.
+    pair.ping_path(Client, PathId::ZERO)?;
+    let start = pair.time;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3 / 2, true);
+    assert_eq!(events, [PathEvent::Idle { id: PathId::ZERO }], "the path");
+
+    let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+    pair.open_path(Client, server_addr, PathStatus::Backup)?;
+    let mut end = None;
+    while end.is_none() && pair.time < start + idle * 3 {
+        let now = timed_step(&mut pair, true);
+        while let Some(event) = pair.poll(Client) {
+            if matches!(
+                event,
+                Event::ConnectionLost {
+                    reason: ConnectionError::TimedOut
+                }
+            ) {
+                end = Some(now - start);
+            }
+        }
+    }
+    let end = end.expect("the connection to a silent peer ends");
+    assert!(
+        (idle..idle + Duration::from_secs(1)).contains(&end),
+        "the connection ended after {end:?}, its idle timeout is {idle:?}"
+    );
     Ok(())
 }
 
