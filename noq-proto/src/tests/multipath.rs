@@ -2853,6 +2853,99 @@ fn an_idle_path_ends_when_another_one_is_established() -> TestResult {
     Ok(())
 }
 
+/// The event comes once in an idle period, also when another path is established and ends, or when
+/// the timeout of the path is set again.
+#[test]
+fn a_path_that_opens_and_ends_starts_no_new_idle_period() -> TestResult {
+    let mut pair = pair_with_idle_paths();
+    let first = PathId::ZERO;
+    let idle = PathEvent::Idle { id: first };
+    let events = path_events_in(&mut pair, PATH_IDLE * 2, true);
+    assert_eq!(events, std::slice::from_ref(&idle), "the peer is silent");
+
+    let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+    let second = pair.open_path(Client, server_addr, PathStatus::Backup)?;
+    let limit = pair.time + PATH_IDLE;
+    let is_established = |event| matches!(event, Event::Path(PathEvent::Established { .. }));
+    while !std::iter::from_fn(|| pair.poll(Client)).any(is_established) {
+        assert!(pair.time < limit, "the second path opens");
+        timed_step(&mut pair, false);
+    }
+    pair.close_path(Client, second, 0u8.into())?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    // When the second path opens, a packet on the first one starts 1 new idle period of it.
+    assert_eq!(
+        events.iter().filter(|event| **event == idle).count(),
+        1,
+        "{events:?}"
+    );
+
+    pair.set_path_max_idle_timeout(Client, first, None)?;
+    pair.set_path_max_idle_timeout(Client, first, Some(PATH_IDLE))?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(
+        events,
+        [],
+        "the timeout was set again in the same idle period"
+    );
+    Ok(())
+}
+
+/// The time from the last packet of the client to the idle event of the server, when the client
+/// moves two times and the server cannot validate its new addresses.
+fn idle_event_after_a_failed_migration(set_the_timeout_again: bool) -> TestResult<Duration> {
+    let mut pair = pair_with_idle_paths();
+    let path = PathId::ZERO;
+    let mut last_packet = pair.time;
+    for moves in [true, true, false] {
+        if moves {
+            pair.routes.as_basic_mut().passive_migration(Client);
+        }
+        pair.ping_path(Client, path)?;
+        pair.drive_client();
+        pair.drive_server();
+        pair.client.inbound.clear();
+        last_packet = pair.time;
+        pair.time += Duration::from_millis(20);
+    }
+    while pair.poll(Server).is_some() {}
+    let moved = pair.network_path(Server, path)?;
+
+    let end = last_packet + PATH_IDLE / 2;
+    while pair.time < end {
+        timed_step(&mut pair, true);
+    }
+    assert_ne!(
+        pair.network_path(Server, path)?,
+        moved,
+        "the server gave the last address up"
+    );
+    if set_the_timeout_again {
+        pair.set_path_max_idle_timeout(Server, path, Some(PATH_IDLE))?;
+    }
+    loop {
+        let now = pair.time;
+        pair.blackhole_step(true, true);
+        if let Some(Event::Path(PathEvent::Idle { .. })) = pair.poll(Server) {
+            return Ok(now - last_packet);
+        }
+        assert!(pair.time < end + PATH_IDLE, "the path gets idle");
+        pair.advance_time();
+    }
+}
+
+/// The idle period belongs to the path and not to its network path: a migration that fails does not
+/// change it.
+#[test]
+fn a_migration_that_fails_keeps_the_idle_period() -> TestResult {
+    assert_eq!(
+        idle_event_after_a_failed_migration(true)?,
+        idle_event_after_a_failed_migration(false)?,
+        "the same timeout, set again, moved the idle event"
+    );
+    Ok(())
+}
+
 /// One step of a pair, with the packets of both sides lost if `silent`. Returns the time at which
 /// the timers of this step fired.
 fn timed_step(pair: &mut ConnPair, silent: bool) -> Instant {

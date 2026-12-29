@@ -108,6 +108,8 @@ impl<T: Into<u32>> From<T> for PathId {
 pub(super) struct PathState {
     pub(super) data: PathData,
     pub(super) prev: Option<(ConnectionId, PathData)>,
+    /// The idle period of the path ID. A migration does not change it.
+    pub(super) idle: IdlePeriod,
 }
 
 impl PathState {
@@ -121,6 +123,23 @@ impl PathState {
             if path_data.remove_in_flight(packet) {
                 return;
             }
+        }
+    }
+}
+
+/// The time that counts for [`PathData::idle_timeout`].
+#[derive(Debug)]
+pub(super) struct IdlePeriod {
+    pub(super) since: Instant,
+    /// Whether the application got [`PathEvent::Idle`] for this period.
+    pub(super) is_told: bool,
+}
+
+impl IdlePeriod {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            is_told: false,
         }
     }
 }
@@ -248,8 +267,6 @@ pub(super) struct PathData {
     /// If expired, the path will be abandoned, unless it is the only established path.  This is
     /// different from the connection-wide idle timeout which closes the connection if expired.
     pub(super) idle_timeout: Option<Duration>,
-    /// The start of the time that counts for [`Self::idle_timeout`].
-    pub(super) idle_since: Instant,
     /// Keep alives to send on this path
     ///
     /// There is also a connection-level keep alive configured in the
@@ -342,7 +359,6 @@ impl PathData {
             first_packet: None,
             pto_count: 0,
             idle_timeout: config.default_path_max_idle_timeout,
-            idle_since: now,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
             draining: false,
@@ -391,7 +407,6 @@ impl PathData {
             first_packet: None,
             pto_count: 0,
             idle_timeout: prev.idle_timeout,
-            idle_since: prev.idle_since,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,
             draining: false,

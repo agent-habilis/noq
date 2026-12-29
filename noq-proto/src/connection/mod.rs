@@ -77,7 +77,7 @@ mod paths;
 pub use paths::{
     ClosedPath, PathAbandonReason, PathEvent, PathId, PathStatus, RttEstimator, SetPathStatusError,
 };
-use paths::{PathData, PathState};
+use paths::{IdlePeriod, PathData, PathState};
 
 pub(crate) mod qlog;
 pub(crate) mod send_buffer;
@@ -385,6 +385,7 @@ impl Connection {
                 PathState {
                     data: PathData::new(network_path, allow_mtud, None, 0, now, &config),
                     prev: None,
+                    idle: IdlePeriod::new(now),
                 },
             )]),
             path_generation_counter: 0,
@@ -696,11 +697,11 @@ impl Connection {
     fn rearm_ended_idle_timers(&mut self, now: Instant) {
         for path_id in self.established_paths().collect::<Vec<_>>() {
             let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
-            let path = self.path_data(path_id);
             if self.timers.get(timer).is_none()
-                && let Some(timeout) = path.idle_timeout
+                && let Some(path) = self.paths.get(&path_id)
+                && let Some(timeout) = path.data.idle_timeout
             {
-                let deadline = path.idle_since + timeout;
+                let deadline = path.idle.since + timeout;
                 self.timers.set(timer, deadline, self.qlog.with_time(now));
             }
         }
@@ -924,18 +925,16 @@ impl Connection {
             .get_mut(&path_id)
             .ok_or(ClosedPath { _private: () })?;
         let prev = mem::replace(&mut path.data.idle_timeout, timeout);
-        let idle_since = path.data.idle_since;
+        let deadline = timeout.map(|timeout| path.idle.since + timeout);
 
         // Adjust the PathIdle timer, accounting for already-elapsed idle time.
         if !self.state.is_closed() {
-            if let Some(new_timeout) = timeout {
-                let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
-                // A timer that ended has given its event for this idle period.
-                let has_ended = prev.is_some() && self.timers.get(timer).is_none();
-                if !has_ended {
-                    let deadline = idle_since + new_timeout;
-                    self.timers.set(timer, deadline, self.qlog.with_time(now));
-                }
+            if let Some(deadline) = deadline {
+                self.timers.set(
+                    Timer::PerPath(path_id, PathTimer::PathIdle),
+                    deadline,
+                    self.qlog.with_time(now),
+                );
             } else {
                 self.timers.stop(
                     Timer::PerPath(path_id, PathTimer::PathIdle),
@@ -1034,7 +1033,11 @@ impl Connection {
             .address_discovery_role
             .should_report(&self.peer_params.address_discovery_role);
 
-        let path = vacant_entry.insert(PathState { data, prev: None });
+        let path = vacant_entry.insert(PathState {
+            data,
+            prev: None,
+            idle: IdlePeriod::new(now),
+        });
 
         let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
         if let Some(pn) = pn {
@@ -2569,8 +2572,12 @@ impl Connection {
                             // The timer of an abandoned path can still be armed, and a handshake
                             // has only one path. So a refusal is no fault.
                             if self.is_only_established_path(path_id) {
-                                self.events
-                                    .push_back(Event::Path(PathEvent::Idle { id: path_id }));
+                                if let Some(path) = self.paths.get_mut(&path_id)
+                                    && !mem::replace(&mut path.idle.is_told, true)
+                                {
+                                    self.events
+                                        .push_back(Event::Path(PathEvent::Idle { id: path_id }));
+                                }
                             } else if let Err(err) =
                                 self.close_path_inner(now, path_id, PathAbandonReason::TimedOut)
                             {
@@ -3945,7 +3952,9 @@ impl Connection {
 
     /// Resets the idle timer of one path
     fn reset_path_idle_timeout(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
-        self.path_data_mut(path_id).idle_since = now;
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            path.idle = IdlePeriod::new(now);
+        }
         if let Some(timeout) = self.path_data(path_id).idle_timeout {
             if self.state.is_closed() {
                 self.timers.stop(
