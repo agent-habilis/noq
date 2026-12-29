@@ -10,18 +10,18 @@ use testresult::TestResult;
 use tracing::info;
 
 use crate::{
-    ClientConfig, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig, FourTuple,
-    Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus, RandomConnectionIdGenerator,
-    ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
+    ClientConfig, ConnectionHandle, ConnectionId, ConnectionIdGenerator, Endpoint, EndpointConfig,
+    FourTuple, Instant, LOCAL_CID_COUNT, NetworkChangeHint, PathId, PathStatus,
+    RandomConnectionIdGenerator, ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
-    ClosePathError, ConnectionError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent,
-    TransportErrorCode, n0_nat_traversal,
+    ClosePathError, ConnectionError, Dir, Event, PathAbandonReason, PathError, PathEvent,
+    StreamEvent, TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
-    ConnPair, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config, min_opt,
-    server_config, subscribe,
+    ConnPair, MAX_MULTIPATH_PATHS, ManyToManyRouting, Pair, SimpleFirewallRouting, client_config,
+    min_opt, server_config, subscribe,
 };
 
 const MAX_PATHS: u32 = 3;
@@ -736,6 +736,352 @@ fn no_establish_after_abandon() -> TestResult {
     );
     assert_matches!(pair.poll(Server), None);
 
+    Ok(())
+}
+
+/// A path that the peer never saw gives its id back when it is abandoned.
+///
+/// The peer answers the PATH_ABANDON as for a path that it has, so both sides drop the state of
+/// the path and allow a new id.
+#[test]
+fn a_path_that_the_peer_never_saw_gives_its_id_back() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let (client_addr, server_addr) = {
+        let routes = pair.routes.as_basic();
+        (routes.client_addr, routes.server_addr)
+    };
+    pair.routes = ManyToManyRouting::simple_symmetric([client_addr], [server_addr]).into();
+    let nobody = FourTuple::from_remote("[::9:9]:1".parse()?);
+    let cids = pair.server.known_cids();
+
+    for n in 0..2 * MAX_MULTIPATH_PATHS {
+        let path_id = pair.open_path(Client, nobody, PathStatus::Available);
+        let path_id = path_id.unwrap_or_else(|err| panic!("path {n} gets an id: {err}"));
+        pair.drive_client();
+        pair.close_path(Client, path_id, 0u8.into())?;
+        pair.drive();
+        assert_matches!(
+            pair.poll(Client),
+            Some(Event::Path(PathEvent::Abandoned { id, .. })) if id == path_id
+        );
+        assert_matches!(
+            pair.poll(Client),
+            Some(Event::Path(PathEvent::Discarded { id, .. })) if id == path_id
+        );
+        assert_matches!(pair.poll(Server), None);
+        assert_eq!(pair.server.known_cids(), cids, "path {n}: the CIDs move on");
+    }
+
+    let network_path = FourTuple::from_remote(server_addr);
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    for side in [Client, Server] {
+        assert_matches!(
+            pair.poll(side),
+            Some(Event::Path(PathEvent::Established { id })) if id == path_id
+        );
+    }
+    Ok(())
+}
+
+/// A peer can abandon each path id that it may use, and no more until the first ones are drained.
+#[test]
+fn the_ids_of_paths_that_never_opened_limit_the_abandons_of_a_peer() -> TestResult {
+    let _guard = subscribe();
+    for (more, allowed) in [(0, true), (1, false)] {
+        let mut pair = ConnPair::builder().enable_multipath().connect();
+        for id in 1..MAX_MULTIPATH_PATHS + more {
+            pair.conn_mut(Client).send_path_abandon(PathId::from(id));
+        }
+        pair.drive_client();
+        pair.advance_time();
+        pair.drive_server();
+        assert_eq!(!pair.is_closed(Server), allowed, "{more} above the limit");
+        pair.drive();
+        if !allowed {
+            assert_matches!(
+                pair.poll(Server),
+                Some(Event::ConnectionLost { reason: ConnectionError::TransportError(error) })
+                    if error.code == TransportErrorCode::PROTOCOL_VIOLATION
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The number of path IDs above 0 that the client may use at the start.
+const FIRST_PATH_IDS: u32 = MAX_MULTIPATH_PATHS - 1;
+
+/// More than the time in which an abandoned path is drained.
+const DRAINED: Duration = Duration::from_secs(5);
+
+/// The client abandons a path that never opened, and gets nothing from the server for `time`.
+fn abandon_with_no_reply(pair: &mut ConnPair, path_id: u32, time: Duration) {
+    pair.conn_mut(Client)
+        .send_path_abandon(PathId::from(path_id));
+    for wait in [Duration::ZERO, time] {
+        pair.time += wait;
+        pair.drive_client();
+        pair.advance_time();
+        pair.drive_server();
+        pair.client.inbound.clear();
+    }
+}
+
+/// A pair with no idle timeout, whose client allows the server more path IDs than it gets.
+fn pair_that_waits() -> ConnPair {
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder.server_transport_cfg.max_idle_timeout = None;
+    builder.client_transport_cfg.max_idle_timeout = None;
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS * 3);
+    let mut pair = builder.connect();
+    pair.drive();
+    pair
+}
+
+/// A pair whose server cannot validate the address of the client, so the PATH_ABANDON for each path
+/// ID that the client may use waits there.
+fn pair_with_abandons_that_wait() -> ConnPair {
+    let mut pair = pair_that_waits();
+    pair.routes.as_basic_mut().passive_migration(Client);
+    for path_id in 1..=FIRST_PATH_IDS {
+        abandon_with_no_reply(&mut pair, path_id, DRAINED);
+        assert!(!pair.is_closed(Server), "the client may use {path_id}");
+    }
+    pair
+}
+
+/// A path ID that ended gives no new one while the PATH_ABANDON for it waits to be sent.
+#[test]
+fn an_abandon_that_waits_gives_no_new_path_id() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_abandons_that_wait();
+    abandon_with_no_reply(&mut pair, FIRST_PATH_IDS + 1, DRAINED);
+    assert!(pair.is_closed(Server), "the server allowed one more ID");
+    while let Some(event) = pair.poll(Server) {
+        if let Event::ConnectionLost { reason } = event {
+            assert_matches!(
+                reason,
+                ConnectionError::TransportError(error)
+                    if error.code == TransportErrorCode::PROTOCOL_VIOLATION
+            );
+            return Ok(());
+        }
+    }
+    panic!("the server tells why it closed the connection");
+}
+
+/// The client gets the new path IDs as soon as the server can send again: one for each that ended.
+#[test]
+fn an_abandon_that_is_sent_gives_a_new_path_id() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_abandons_that_wait();
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.ping(Client);
+    pair.drive();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    for n in 1..=FIRST_PATH_IDS {
+        let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+        assert_eq!(path_id, PathId::from(FIRST_PATH_IDS + n));
+        pair.drive();
+    }
+    let more = pair.open_path(Client, network_path, PathStatus::Available);
+    assert_eq!(more, Err(PathError::MaxPathIdReached));
+    Ok(())
+}
+
+/// The client may use each path ID that it got, also while a later PATH_ABANDON waits.
+#[test]
+fn an_abandon_that_waits_takes_no_path_id_back() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_that_waits();
+    pair.conn_mut(Client).send_path_abandon(PathId::from(1u8));
+    pair.drive();
+    pair.time += DRAINED;
+    pair.drive();
+    let new = FIRST_PATH_IDS + 1;
+
+    pair.routes.as_basic_mut().passive_migration(Client);
+    for path_id in 2..=new {
+        abandon_with_no_reply(&mut pair, path_id, Duration::ZERO);
+        assert!(!pair.is_closed(Server), "the client may use {path_id}");
+    }
+    Ok(())
+}
+
+/// The endpoint forgets the reset token of a path that the peer abandoned, also if the path never
+/// opened here.
+#[test]
+fn a_path_that_never_opened_leaves_no_reset_token() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.drive();
+    let before = pair.server.known_reset_tokens();
+    let ended = PathId::from(1u8);
+    let now = pair.time;
+    pair.conn_mut(Client).rotate_local_cid(ended, 1, now);
+    pair.drive();
+    assert_eq!(
+        pair.server.known_reset_tokens(),
+        before + 1,
+        "the path has a token"
+    );
+
+    pair.conn_mut(Client).send_path_abandon(ended);
+    pair.drive();
+    assert_eq!(pair.server.known_reset_tokens(), before);
+    Ok(())
+}
+
+/// The paths of the client after path 1 ended and the server set its limit again before the drain of
+/// that path ended.
+fn paths_after_one_ended(opened: bool) -> TestResult<Vec<PathId>> {
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(MAX_PATHS * 3);
+    let mut pair = builder.connect();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let ended = PathId::from(1u8);
+    if opened {
+        pair.open_path(Client, network_path, PathStatus::Available)?;
+        pair.drive();
+        pair.close_path(Server, ended, 0u8.into())?;
+    } else {
+        pair.conn_mut(Client).send_path_abandon(ended);
+        pair.drive_client();
+        pair.advance_time();
+        pair.drive_server();
+    }
+    pair.set_max_concurrent_paths(Server, MAX_PATHS)?;
+    pair.drive();
+    pair.time += Duration::from_secs(5);
+    pair.drive();
+
+    let mut paths = vec![PathId::ZERO];
+    let refusal = loop {
+        match pair.open_path(Client, network_path, PathStatus::Available) {
+            Ok(path_id) => paths.push(path_id),
+            Err(err) => break err,
+        }
+        pair.drive();
+    };
+    assert_eq!(refusal, PathError::MaxPathIdReached, "{paths:?}");
+    Ok(paths)
+}
+
+/// A path that ended gives the peer 1 new path id, also when the limit is set again before the peer
+/// may use it.
+#[test]
+fn a_path_that_ended_gives_one_path_id() -> TestResult {
+    let _guard = subscribe();
+    let paths = [0u8, 2, 3].map(PathId::from).to_vec();
+    assert_eq!(
+        [paths_after_one_ended(false)?, paths_after_one_ended(true)?],
+        [paths.clone(), paths],
+        "the path that ended never opened, and was open"
+    );
+    Ok(())
+}
+
+/// An idle timeout can be so long that its deadline is no [`Instant`]. The path then never ends by it.
+#[test]
+fn an_idle_timeout_that_no_clock_reaches_ends_no_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, Some(Duration::from_secs(1)))?;
+    pair.drive();
+
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, Some(Duration::MAX))?;
+    pair.ping_path(Client, PathId::ZERO)?;
+    pair.drive();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    pair.time += Duration::from_secs(5);
+    pair.drive();
+
+    assert_matches!(pair.path_status(Client, PathId::ZERO), Ok(_));
+    Ok(())
+}
+
+/// A keep-alive interval can be so long that its end is no [`Instant`]. It then sends nothing, and it
+/// ends the shorter interval before it.
+#[test]
+fn a_keep_alive_interval_that_no_clock_reaches_sends_nothing() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .keep_alive_interval(Some(Duration::MAX));
+    let mut pair = builder.connect();
+    for interval in [Duration::from_secs(1), Duration::MAX] {
+        pair.set_path_keep_alive_interval(Client, PathId::ZERO, Some(interval))?;
+        pair.ping_path(Client, PathId::ZERO)?;
+        pair.drive();
+    }
+
+    let sent = pair.stats(Client).frame_tx.ping;
+    pair.time += Duration::from_secs(5);
+    pair.drive();
+
+    assert_eq!(pair.stats(Client).frame_tx.ping, sent, "a keep-alive");
+    Ok(())
+}
+
+/// The first packet of a path can arrive after its PATH_ABANDON. It opens nothing.
+///
+/// The endpoint still knows the CID of the packet, so it gives no stateless reset.
+#[test]
+fn a_packet_after_the_abandon_opens_no_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive_client();
+    let late: Vec<_> = pair.server.inbound.drain().collect();
+    assert!(
+        !late.is_empty(),
+        "the first packet of the path is on its way"
+    );
+
+    pair.close_path(Client, path_id, 0u8.into())?;
+    pair.drive_client();
+    pair.advance_time();
+    pair.drive_server();
+    pair.time += Duration::from_millis(1);
+    pair.drive_server();
+    let answers = pair.client.inbound.len();
+    let now = pair.time;
+    for (_, packet) in late {
+        pair.server.inbound.push(now, packet);
+    }
+    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+        pair.drive_server();
+    }
+
+    assert_eq!(
+        pair.client.inbound.len(),
+        answers,
+        "the late packet gets no answer"
+    );
+    assert_eq!(
+        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "a late packet is no fault"
+    );
+    assert!(
+        pair.path_status(Server, path_id).is_err(),
+        "it opens no path"
+    );
+    pair.drive();
+    assert_matches!(pair.poll(Server), None);
+    assert!(!pair.is_closed(Client) && !pair.is_closed(Server));
     Ok(())
 }
 
@@ -2448,6 +2794,118 @@ impl tracing::Subscriber for CountsWarnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// A client that waits for the handshake for `silence`, while the server gets nothing. The idle
+/// timeout of its paths is 1 s, and the one of the connection is `idle`.
+fn client_in_a_silent_handshake(idle: Duration, silence: Duration) -> (Pair, ConnectionHandle) {
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .default_path_max_idle_timeout(Some(Duration::from_secs(1)))
+        .max_idle_timeout(Some(idle.try_into().expect("a short time")));
+    let (mut pair, client_cfg) = builder.build_pair();
+    let client = pair.begin_connect(client_cfg);
+    let end = pair.time + silence;
+    // A step does not advance the time to an idle timer.
+    while pair.time < end && (pair.blackhole_step(true, true) || pair.advance_time()) {}
+    (pair, client)
+}
+
+/// The idle timer of the path of a handshake is no fault, and it does not end the handshake: the
+/// path is the only one, and the connection idle timeout governs it.
+#[test]
+fn the_idle_timeout_of_the_path_does_not_end_a_handshake() {
+    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+    let idle = Duration::from_secs(5);
+    for (silence, ends) in [(idle * 9 / 10, false), (idle * 2, true)] {
+        let (mut pair, client) = client_in_a_silent_handshake(idle, silence);
+        let conn = pair.client_conn_mut(client);
+        let mut end = None;
+        while let Some(event) = conn.poll() {
+            end = Some(event);
+        }
+        if ends {
+            let timed_out = Event::ConnectionLost {
+                reason: ConnectionError::TimedOut,
+            };
+            assert_eq!(
+                format!("{end:?}"),
+                format!("{:?}", Some(timed_out)),
+                "after {silence:?}"
+            );
+        } else {
+            assert!(end.is_none(), "after {silence:?}: {end:?}");
+            assert!(conn.is_handshaking(), "after {silence:?}");
+        }
+    }
+    assert_eq!(
+        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the idle timer of the only path is not a fault"
+    );
+}
+
+/// The path of a handshake that took longer than its idle timeout has this timeout after the
+/// handshake: each packet that the path receives sets its timer again.
+#[test]
+fn the_path_of_a_slow_handshake_keeps_its_idle_timeout() -> TestResult {
+    let (mut pair, client) =
+        client_in_a_silent_handshake(Duration::from_secs(60), Duration::from_secs(3));
+    while pair.client_conn_mut(client).is_handshaking() {
+        assert!(pair.step() || pair.advance_time(), "the client waits");
+    }
+    pair.drive();
+    let server = pair.server.assert_accept();
+    pair.finish_connect(client, server);
+    let mut pair = ConnPair::new(pair, client, server);
+    let server_addr = pair.routes.public_server_addr();
+    pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    let mut abandoned = None;
+    for _ in 0..20 {
+        pair.drive();
+        while let Some(event) = pair.poll(Client) {
+            if let Event::Path(PathEvent::Abandoned { id, reason }) = event {
+                abandoned = abandoned.or(Some((id, reason)));
+            }
+        }
+        if abandoned.is_some() {
+            break;
+        }
+        pair.advance_time();
+    }
+    assert_eq!(abandoned, Some((PathId::ZERO, PathAbandonReason::TimedOut)));
+    Ok(())
+}
+
+/// The idle timer of an abandoned path is no fault: the application can set the timeout before it
+/// knows that the path is abandoned.
+#[test]
+fn the_idle_timer_of_an_abandoned_path_is_not_a_warning() -> TestResult {
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    let server_addr = pair.routes.public_server_addr();
+    let path = pair.open_path(
+        Client,
+        FourTuple::from_remote(server_addr),
+        PathStatus::Available,
+    )?;
+    pair.drive();
+    let warnings = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let _guard = tracing::subscriber::set_default(CountsWarnings(Arc::clone(&warnings)));
+    pair.close_path(Client, path, 0u8.into())?;
+    pair.set_path_max_idle_timeout(Client, path, Some(Duration::from_nanos(1)))?;
+    pair.drive();
+    assert_eq!(
+        warnings.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the idle timer of an abandoned path is not a fault"
+    );
+    Ok(())
+}
+
 /// The idle timer of the last open path fires without a warning. Two paths carry the same idle
 /// timeout and no traffic: the first to expire is abandoned, the second is the last open path,
 /// which stays, and the connection idle timeout governs it from there.
@@ -2515,6 +2973,310 @@ fn an_idle_timer_on_the_last_open_path_is_not_a_warning() -> TestResult {
         warnings.load(std::sync::atomic::Ordering::Relaxed),
         0,
         "the idle timer of the last open path logged a warning"
+    );
+    Ok(())
+}
+
+/// The idle timeout of each path in [`pair_with_idle_paths`].
+const PATH_IDLE: Duration = Duration::from_secs(4);
+
+/// A pair where only the idle timeout of a path ends something, with no events that wait.
+fn pair_with_idle_paths() -> ConnPair {
+    let mut builder = ConnPair::builder()
+        .enable_multipath()
+        .disable_mtud_discovery();
+    for config in [
+        &mut builder.server_transport_cfg,
+        &mut builder.client_transport_cfg,
+    ] {
+        config.default_path_max_idle_timeout(Some(PATH_IDLE));
+        config.max_idle_timeout = None;
+    }
+    let mut pair = builder.connect();
+    pair.drive();
+    while pair.poll(Client).is_some() {}
+    pair
+}
+
+/// Runs the pair for `time`, with the packets of both sides lost if `silent`. Returns what happened
+/// to the paths of the client.
+fn path_events_in(pair: &mut ConnPair, time: Duration, silent: bool) -> Vec<PathEvent> {
+    let end = pair.time + time;
+    while pair.time < end {
+        timed_step(pair, silent);
+    }
+    std::iter::from_fn(|| pair.poll(Client))
+        .filter_map(|event| match event {
+            Event::Path(event @ (PathEvent::Idle { .. } | PathEvent::Established { .. })) => {
+                Some(event)
+            }
+            Event::Path(event @ PathEvent::Abandoned { .. }) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The only established path stays when it is idle, also while another one opens, and the
+/// application gets one event in an idle period.
+#[test]
+fn the_only_established_path_stays_and_tells_that_it_is_idle() -> TestResult {
+    let mut pair = pair_with_idle_paths();
+    let idle = PathEvent::Idle { id: PathId::ZERO };
+    let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+    // The first send after a received packet starts the idle period. A keep-alive does the same.
+    pair.ping_path(Client, PathId::ZERO)?;
+    let opening = pair.open_path(Client, server_addr, PathStatus::Backup)?;
+    let ended = PathEvent::Abandoned {
+        id: opening,
+        reason: PathAbandonReason::TimedOut,
+    };
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(events, [idle.clone(), ended], "the peer is silent");
+
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, Some(PATH_IDLE))?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(events, [], "the same idle period");
+
+    pair.ping_path(Client, PathId::ZERO)?;
+    let events = path_events_in(&mut pair, PATH_IDLE / 2, false);
+    assert_eq!(events, [], "the peer answers");
+    pair.ping_path(Client, PathId::ZERO)?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(events, [idle], "the peer is silent again");
+    assert!(!pair.is_closed(Client), "the connection stays open");
+    Ok(())
+}
+
+/// A path that stayed while it was idle ends when another path is established, and it stays when it
+/// received a packet before that.
+#[test]
+fn an_idle_path_ends_when_another_one_is_established() -> TestResult {
+    for answers in [false, true] {
+        let mut pair = pair_with_idle_paths();
+        let first = PathId::ZERO;
+        let events = path_events_in(&mut pair, PATH_IDLE * 2, true);
+        assert_eq!(events, [PathEvent::Idle { id: first }], "{answers}");
+
+        if answers {
+            pair.ping_path(Client, first)?;
+        }
+        let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+        let second = pair.open_path(Client, server_addr, PathStatus::Backup)?;
+        let events = path_events_in(&mut pair, PATH_IDLE / 2, false);
+        let mut expected = vec![PathEvent::Established { id: second }];
+        if !answers {
+            expected.push(PathEvent::Abandoned {
+                id: first,
+                reason: PathAbandonReason::TimedOut,
+            });
+        }
+        assert_eq!(events, expected, "the first path answers: {answers}");
+    }
+    Ok(())
+}
+
+/// The event comes once in an idle period, also when another path is established and ends, or when
+/// the timeout of the path is set again.
+#[test]
+fn a_path_that_opens_and_ends_starts_no_new_idle_period() -> TestResult {
+    let mut pair = pair_with_idle_paths();
+    let first = PathId::ZERO;
+    let idle = PathEvent::Idle { id: first };
+    let events = path_events_in(&mut pair, PATH_IDLE * 2, true);
+    assert_eq!(events, std::slice::from_ref(&idle), "the peer is silent");
+
+    let server_addr = FourTuple::from_remote(pair.routes.public_server_addr());
+    let second = pair.open_path(Client, server_addr, PathStatus::Backup)?;
+    let limit = pair.time + PATH_IDLE;
+    let is_established = |event| matches!(event, Event::Path(PathEvent::Established { .. }));
+    while !std::iter::from_fn(|| pair.poll(Client)).any(is_established) {
+        assert!(pair.time < limit, "the second path opens");
+        timed_step(&mut pair, false);
+    }
+    pair.close_path(Client, second, 0u8.into())?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    // When the second path opens, a packet on the first one starts 1 new idle period of it.
+    assert_eq!(
+        events.iter().filter(|event| **event == idle).count(),
+        1,
+        "{events:?}"
+    );
+
+    pair.set_path_max_idle_timeout(Client, first, None)?;
+    pair.set_path_max_idle_timeout(Client, first, Some(PATH_IDLE))?;
+    let events = path_events_in(&mut pair, PATH_IDLE * 3, true);
+    assert_eq!(
+        events,
+        [],
+        "the timeout was set again in the same idle period"
+    );
+    Ok(())
+}
+
+/// The time from a packet of the client to the next send of the server in
+/// [`pair_after_a_failed_migration`].
+const BEFORE_THE_SEND: Duration = Duration::from_millis(20);
+
+/// A pair whose client moved two times and is silent since the returned time. The server cannot
+/// validate the last address and gives it up, after `in_the_migration` ran.
+fn pair_after_a_failed_migration(
+    in_the_migration: impl FnOnce(&mut ConnPair) -> TestResult,
+) -> TestResult<(ConnPair, Instant)> {
+    let mut pair = pair_with_idle_paths();
+    let path = PathId::ZERO;
+    let mut last_packet = pair.time;
+    let stream = pair.streams(Client).open(Dir::Uni).expect("a stream");
+    for moves in [true, true, false] {
+        if moves {
+            pair.routes.as_basic_mut().passive_migration(Client);
+        }
+        // The server can send 3 times as many bytes as it received from an address with no proof.
+        pair.send_stream(Client, stream).write(&[0; 1000])?;
+        pair.drive_client();
+        pair.drive_server();
+        pair.client.inbound.clear();
+        last_packet = pair.time;
+        pair.time += BEFORE_THE_SEND;
+    }
+    while pair.poll(Server).is_some() {}
+    let moved = pair.network_path(Server, path)?;
+    in_the_migration(&mut pair)?;
+
+    let end = last_packet + PATH_IDLE / 2;
+    while pair.time < end {
+        timed_step(&mut pair, true);
+    }
+    assert_ne!(
+        pair.network_path(Server, path)?,
+        moved,
+        "the server gave the last address up"
+    );
+    Ok((pair, last_packet))
+}
+
+/// The time from the last packet of the client to the idle event of the server, when a migration
+/// fails and `then` runs.
+fn idle_event_after_a_failed_migration(
+    then: impl FnOnce(&mut ConnPair) -> TestResult,
+) -> TestResult<Duration> {
+    let (mut pair, last_packet) = pair_after_a_failed_migration(|_| Ok(()))?;
+    then(&mut pair)?;
+    let end = pair.time + PATH_IDLE * 2;
+    loop {
+        let now = pair.time;
+        pair.blackhole_step(true, true);
+        if let Some(Event::Path(PathEvent::Idle { .. })) = pair.poll(Server) {
+            return Ok(now - last_packet);
+        }
+        assert!(pair.time < end, "the path gets idle");
+        pair.advance_time();
+    }
+}
+
+/// The idle period belongs to the path and not to its network path: a migration that fails does not
+/// change it.
+#[test]
+fn a_migration_that_fails_keeps_the_idle_period() -> TestResult {
+    let _guard = subscribe();
+    let path = PathId::ZERO;
+    // The last packet starts a period, and only the first send after it restarts that period.
+    let idle_event = BEFORE_THE_SEND + PATH_IDLE;
+    assert_eq!(idle_event_after_a_failed_migration(|_| Ok(()))?, idle_event);
+    assert_eq!(
+        idle_event_after_a_failed_migration(|pair| {
+            pair.set_path_max_idle_timeout(Server, path, Some(PATH_IDLE))?;
+            Ok(())
+        })?,
+        idle_event,
+        "the same timeout, set again, moved the idle event"
+    );
+    Ok(())
+}
+
+/// What the server knows of a path ID: its own status, the status of the client, the idle timeout
+/// and the keep-alive interval.
+type PathIdSettings = (
+    PathStatus,
+    Option<PathStatus>,
+    Option<Duration>,
+    Option<Duration>,
+);
+
+/// The settings that [`set_the_path_id`] makes.
+const PATH_ID_SETTINGS: PathIdSettings = (
+    PathStatus::Backup,
+    Some(PathStatus::Backup),
+    Some(Duration::from_secs(9)),
+    Some(Duration::from_secs(7)),
+);
+
+fn set_the_path_id(pair: &mut ConnPair, path: PathId) -> TestResult {
+    let (status, _, idle_timeout, keep_alive) = PATH_ID_SETTINGS;
+    pair.set_path_status(Server, path, status)?;
+    pair.set_path_max_idle_timeout(Server, path, idle_timeout)?;
+    pair.set_path_keep_alive_interval(Server, path, keep_alive)?;
+    Ok(())
+}
+
+fn path_id_settings(pair: &mut ConnPair, path: PathId) -> TestResult<PathIdSettings> {
+    Ok((
+        pair.path_status(Server, path)?,
+        pair.remote_path_status(Server, path),
+        pair.set_path_max_idle_timeout(Server, path, None)?,
+        pair.set_path_keep_alive_interval(Server, path, None)?,
+    ))
+}
+
+/// The settings belong to the path ID: a migration to another address does not change them.
+#[test]
+fn a_migration_keeps_the_settings_of_the_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_idle_paths();
+    let path = PathId::ZERO;
+    set_the_path_id(&mut pair, path)?;
+    pair.set_path_status(Client, path, PathStatus::Backup)?;
+    pair.drive();
+    let before = pair.network_path(Server, path)?;
+
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.ping_path(Client, path)?;
+    pair.drive_bounded(200);
+    assert_ne!(pair.network_path(Server, path)?, before, "the path moved");
+    assert_eq!(path_id_settings(&mut pair, path)?, PATH_ID_SETTINGS);
+    Ok(())
+}
+
+/// Settings that the application makes while a migration is in work stay when the migration fails.
+#[test]
+fn a_migration_that_fails_keeps_the_settings_of_the_path() -> TestResult {
+    let _guard = subscribe();
+    let path = PathId::ZERO;
+    let (mut pair, _) = pair_after_a_failed_migration(|pair| set_the_path_id(pair, path))?;
+    let (status, _, idle_timeout, keep_alive) = path_id_settings(&mut pair, path)?;
+    let (own, _, idle, keep) = PATH_ID_SETTINGS;
+    assert_eq!((status, idle_timeout, keep_alive), (own, idle, keep));
+    Ok(())
+}
+
+/// The peer hears of a new status also after a migration.
+#[test]
+fn a_status_that_is_set_after_a_migration_reaches_the_peer() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_idle_paths();
+    let path = PathId::ZERO;
+    for status in [PathStatus::Backup, PathStatus::Available] {
+        pair.set_path_status(Server, path, status)?;
+        pair.drive_bounded(200);
+    }
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.ping_path(Client, path)?;
+    pair.drive_bounded(200);
+
+    pair.set_path_status(Server, path, PathStatus::Backup)?;
+    pair.drive_bounded(200);
+    assert_eq!(
+        pair.remote_path_status(Client, path),
+        Some(PathStatus::Backup)
     );
     Ok(())
 }

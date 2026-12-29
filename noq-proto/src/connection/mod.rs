@@ -77,7 +77,7 @@ mod paths;
 pub use paths::{
     ClosedPath, PathAbandonReason, PathEvent, PathId, PathStatus, RttEstimator, SetPathStatusError,
 };
-use paths::{PathData, PathState};
+use paths::{IdlePeriod, PathData, PathState};
 
 pub(crate) mod qlog;
 pub(crate) mod send_buffer;
@@ -213,7 +213,7 @@ pub struct Connection {
     /// An authenticated packet on any path resets this timer. After it, only the first
     /// ack-eliciting packet that we send resets the timer again, whichever path carries it. See
     /// <https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1>. The timer of a path has its own
-    /// flag, [`PathData::permit_idle_reset`].
+    /// flag, [`PathState::permit_idle_reset`].
     permit_idle_reset: bool,
     /// Negotiated idle timeout
     idle_timeout: Option<Duration>,
@@ -282,6 +282,9 @@ pub struct Connection {
     /// when multipath is disabled this will be set to 1, it is not used in that case
     /// though.
     max_concurrent_paths: NonZeroU32,
+    /// The abandoned paths that ended: the peer may use a new path ID for each whose PATH_ABANDON
+    /// is sent, see [`Connection::update_max_path_id`]
+    ended_paths: AbandonedPaths,
     /// Local maximum [`PathId`] to be used
     ///
     /// This is initially set to [`TransportConfig::get_initial_max_path_id`] when multipath
@@ -382,10 +385,11 @@ impl Connection {
             local_cid_state,
             paths: BTreeMap::from_iter([(
                 PathId::ZERO,
-                PathState {
-                    data: PathData::new(network_path, allow_mtud, None, 0, now, &config),
-                    prev: None,
-                },
+                PathState::new(
+                    PathData::new(network_path, allow_mtud, None, 0, now, &config),
+                    now,
+                    &config,
+                ),
             )]),
             path_generation_counter: 0,
             allow_mtud,
@@ -437,6 +441,7 @@ impl Connection {
 
             // peer params are not yet known, so multipath is not enabled
             max_concurrent_paths: NonZeroU32::MIN,
+            ended_paths: Default::default(),
             local_max_path_id: PathId::ZERO,
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
@@ -608,8 +613,6 @@ impl Connection {
     /// Closes a path and sends a PATH_ABANDON frame with the passed error code.
     ///
     /// Returns [`ClosePathError::LastOpenPath`] if this is the last open path.
-    /// It does allow closing paths which have not yet been opened, as e.g. is the case
-    /// when receiving a PATH_ABANDON from the peer for a path that was never opened locally.
     pub fn close_path(
         &mut self,
         now: Instant,
@@ -678,32 +681,43 @@ impl Connection {
         Ok(())
     }
 
+    /// Whether `path_id` is the only path that can carry application data.
+    ///
+    /// A path that is still opening does not count: the peer can be unreachable on it.
+    fn is_only_established_path(&self, path_id: PathId) -> bool {
+        self.state.is_established() && self.established_paths().eq([path_id])
+    }
+
+    /// The paths that the peer answered on and that are not abandoned.
+    fn established_paths(&self) -> impl Iterator<Item = PathId> + '_ {
+        self.paths.keys().copied().filter(|id| {
+            let space = self.spaces[SpaceId::Data].number_spaces.get(id);
+            !self.abandoned_paths.contains(id)
+                && space.is_some_and(|space| space.open_status == OpenStatus::Informed)
+        })
+    }
+
+    /// Arms the idle timers that ended on a path that stayed, because now another path is established.
+    fn rearm_ended_idle_timers(&mut self, now: Instant) {
+        for path_id in self.established_paths().collect::<Vec<_>>() {
+            let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
+            if self.timers.get(timer).is_none()
+                && let Some(path) = self.paths.get(&path_id)
+                && let Some(timeout) = path.idle_timeout
+                && let Some(deadline) = path.idle.deadline(timeout)
+            {
+                self.timers.set(timer, deadline, self.qlog.with_time(now));
+            }
+        }
+    }
+
     /// Unconditionally abandon a path.
     ///
     /// Only to be called once sure this path should be abandoned, all checks
     /// should have happened before calling this.
     fn abandon_path(&mut self, now: Instant, path_id: PathId, reason: PathAbandonReason) {
         trace!(%path_id, ?reason, "abandoning path");
-
-        let pending_space = &mut self.spaces[SpaceId::Data].pending;
-        // Send PATH_ABANDON
-        pending_space
-            .path_abandon
-            .insert(path_id, reason.error_code());
-
-        // Remove pending NEW CIDs for this path
-        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
-        pending_space.path_status.retain(|&id| id != path_id);
-
-        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other paths)
-        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
-            for sent_packet in space.sent_packets.values_mut() {
-                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
-                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
-                    retransmits.path_status.retain(|&id| id != path_id);
-                }
-            }
-        }
+        self.abandon_path_id(path_id, reason.error_code());
 
         // We can't send anything on abandoned paths, so we set
         // tail-loss probes to zero.
@@ -714,12 +728,6 @@ impl Connection {
         // Note: remote CIDs are NOT removed here. They are removed when the PATH_ABANDON
         // frame is actually written to a packet (in populate_packet). This allows sending
         // PATH_ABANDON on the abandoned path itself when no other path exists (#509).
-        debug_assert!(!self.state.is_drained()); // requirement for endpoint_events, checked in `close_path_inner`
-        self.endpoint_events
-            .push_back(EndpointEventInner::RetireResetToken(path_id));
-
-        self.abandoned_paths.insert(path_id);
-
         for timer in PathTimer::VALUES {
             // match for completeness
             let keep_timer = match timer {
@@ -764,13 +772,68 @@ impl Connection {
         }));
     }
 
+    /// Abandons a path that the peer abandoned before a packet of it arrived here.
+    ///
+    /// The path has no state here, so the application gets no event. The peer still needs our
+    /// PATH_ABANDON to drop its state. A new path id is allowed once the path is drained: a peer
+    /// needs no packet per path for this, so the number of ids limits what we keep.
+    // https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-3.4-7
+    fn abandon_unopened_path(&mut self, now: Instant, path_id: PathId, error_code: VarInt) {
+        trace!(%path_id, "peer abandoned a path that never opened here");
+        self.abandon_path_id(path_id, error_code.into());
+
+        // The CIDs stay known for packets of the path that are still on their way.
+        let rtt = RttEstimator::new(self.config.initial_rtt);
+        let pto = rtt.pto_base() + self.ack_frequency.max_ack_delay_for_pto();
+        self.timers.set(
+            Timer::PerPath(path_id, PathTimer::PathDrained),
+            now + 3 * pto,
+            self.qlog.with_time(now),
+        );
+    }
+
+    /// Marks the path id as abandoned, sends PATH_ABANDON for it and retires its reset token.
+    fn abandon_path_id(&mut self, path_id: PathId, error_code: TransportErrorCode) {
+        self.abandoned_paths.insert(path_id);
+
+        debug_assert!(!self.state.is_drained()); // requirement for endpoint_events: a drained connection abandons no path
+        self.endpoint_events
+            .push_back(EndpointEventInner::RetireResetToken(path_id));
+
+        let pending_space = &mut self.spaces[SpaceId::Data].pending;
+        // Send PATH_ABANDON
+        pending_space.path_abandon.insert(path_id, error_code);
+
+        // Remove pending NEW CIDs for this path
+        pending_space.new_cids.retain(|cid| cid.path_id != path_id);
+        pending_space.path_status.retain(|&id| id != path_id);
+
+        // Cleanup retransmits across ALL paths (CIDs for path_id may have been transmitted on other paths)
+        for space in self.spaces[SpaceId::Data].iter_paths_mut() {
+            for sent_packet in space.sent_packets.values_mut() {
+                if let Some(retransmits) = sent_packet.retransmits.get_mut() {
+                    retransmits.new_cids.retain(|cid| cid.path_id != path_id);
+                    retransmits.path_status.retain(|&id| id != path_id);
+                }
+            }
+        }
+    }
+
     /// Gets the [`PathData`] for a known [`PathId`].
     ///
     /// Will panic if the path_id does not reference any known path.
     #[track_caller]
     fn path_data(&self, path_id: PathId) -> &PathData {
-        if let Some(data) = self.paths.get(&path_id) {
-            &data.data
+        &self.path_state(path_id).data
+    }
+
+    /// Gets the [`PathState`] for a known [`PathId`].
+    ///
+    /// Will panic if the path_id does not reference any known path.
+    #[track_caller]
+    fn path_state(&self, path_id: PathId) -> &PathState {
+        if let Some(path) = self.paths.get(&path_id) {
+            path
         } else {
             panic!(
                 "unknown path: {path_id}, currently known paths: {:?}",
@@ -784,7 +847,15 @@ impl Connection {
     /// Will panic if the path_id does not reference any known path.
     #[track_caller]
     fn path_data_mut(&mut self, path_id: PathId) -> &mut PathData {
-        &mut self.paths.get_mut(&path_id).expect("known path").data
+        &mut self.path_state_mut(path_id).data
+    }
+
+    /// Gets the [`PathState`] for a known [`PathId`].
+    ///
+    /// Will panic if the path_id does not reference any known path.
+    #[track_caller]
+    fn path_state_mut(&mut self, path_id: PathId) -> &mut PathState {
+        self.paths.get_mut(&path_id).expect("known path")
     }
 
     /// Gets a reference to the [`PathData`] for a [`PathId`]
@@ -808,8 +879,9 @@ impl Connection {
 
     /// Gets the local [`PathStatus`] for a known [`PathId`]
     pub fn path_status(&self, path_id: PathId) -> Result<PathStatus, ClosedPath> {
-        self.path(path_id)
-            .map(PathData::local_status)
+        self.paths
+            .get(&path_id)
+            .map(PathState::local_status)
             .ok_or(ClosedPath { _private: () })
     }
 
@@ -832,7 +904,8 @@ impl Connection {
             return Err(SetPathStatusError::MultipathNotNegotiated);
         }
         let path = self
-            .path_mut(path_id)
+            .paths
+            .get_mut(&path_id)
             .ok_or(SetPathStatusError::ClosedPath)?;
         let prev = match path.status.local_update(status) {
             Some(prev) => {
@@ -852,7 +925,7 @@ impl Connection {
     //    this as an API, but for now it allows me to write a test easily.
     // TODO(flub): Technically this should be a Result<Option<PathSTatus>>?
     pub fn remote_path_status(&self, path_id: PathId) -> Option<PathStatus> {
-        self.path(path_id).and_then(|path| path.remote_status())
+        self.paths.get(&path_id).and_then(PathState::remote_status)
     }
 
     /// Sets the max_idle_timeout for a specific path.
@@ -873,20 +946,17 @@ impl Connection {
             .paths
             .get_mut(&path_id)
             .ok_or(ClosedPath { _private: () })?;
-        let prev = mem::replace(&mut path.data.idle_timeout, timeout);
+        let prev = mem::replace(&mut path.idle_timeout, timeout);
+        let deadline = timeout.and_then(|timeout| path.idle.deadline(timeout));
 
         // Adjust the PathIdle timer, accounting for already-elapsed idle time.
         if !self.state.is_closed() {
-            if let Some(new_timeout) = timeout {
-                let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
-                let deadline = match (prev, self.timers.get(timer)) {
-                    (Some(old_timeout), Some(old_deadline)) => {
-                        let last_activity = old_deadline.checked_sub(old_timeout).unwrap_or(now);
-                        last_activity + new_timeout
-                    }
-                    _ => now + new_timeout,
-                };
-                self.timers.set(timer, deadline, self.qlog.with_time(now));
+            if let Some(deadline) = deadline {
+                self.timers.set(
+                    Timer::PerPath(path_id, PathTimer::PathIdle),
+                    deadline,
+                    self.qlog.with_time(now),
+                );
             } else {
                 self.timers.stop(
                     Timer::PerPath(path_id, PathTimer::PathIdle),
@@ -912,7 +982,7 @@ impl Connection {
             .paths
             .get_mut(&path_id)
             .ok_or(ClosedPath { _private: () })?;
-        Ok(mem::replace(&mut path.data.keep_alive, interval))
+        Ok(mem::replace(&mut path.keep_alive, interval))
     }
 
     /// Find an open, validated path that's on the same network path as the given network path.
@@ -933,7 +1003,7 @@ impl Connection {
         // matheus23: Perhaps looking at !self.abandoned_paths.contains(path_id) is enough, given keep-alives?
     }
 
-    /// Creates the [`PathData`] for a new [`PathId`].
+    /// Creates the [`PathState`] for a new [`PathId`].
     ///
     /// Called for incoming packets as well as when opening a new path locally.
     fn create_path(
@@ -942,14 +1012,14 @@ impl Connection {
         network_path: FourTuple,
         now: Instant,
         pn: Option<u64>,
-    ) -> &mut PathData {
+    ) -> &mut PathState {
         let valid_path = self.find_validated_path_on_network_path(network_path);
         let validated = valid_path.is_some();
         let initial_rtt = valid_path.map(|(_, path)| path.data.rtt.conservative());
         let vacant_entry = match self.paths.entry(path_id) {
             btree_map::Entry::Vacant(vacant_entry) => vacant_entry,
             btree_map::Entry::Occupied(occupied_entry) => {
-                return &mut occupied_entry.into_mut().data;
+                return occupied_entry.into_mut();
             }
         };
 
@@ -985,7 +1055,7 @@ impl Connection {
             .address_discovery_role
             .should_report(&self.peer_params.address_discovery_role);
 
-        let path = vacant_entry.insert(PathState { data, prev: None });
+        let path = vacant_entry.insert(PathState::new(data, now, &self.config));
 
         let mut pn_space = spaces::PacketNumberSpace::new(now, SpaceId::Data, &mut self.rng);
         if let Some(pn) = pn {
@@ -1009,7 +1079,7 @@ impl Connection {
             // soon. It is up to the remote to handle this situation.
         }
 
-        &mut path.data
+        path
     }
 
     /// Returns packets to transmit
@@ -1159,7 +1229,7 @@ impl Connection {
             self.remote_cids.contains_key(path_id)
                 && !self.abandoned_paths.contains(path_id)
                 && path.data.validated
-                && path.data.local_status() == PathStatus::Available
+                && path.local_status() == PathStatus::Available
         });
 
         // Such a space is able to send SpaceKind::Data frames.
@@ -1172,9 +1242,9 @@ impl Connection {
         let is_handshaking = self.is_handshaking();
         let has_cids = self.remote_cids.contains_key(&path_id);
         let is_abandoned = self.abandoned_paths.contains(&path_id);
-        let path_data = self.path_data(path_id);
-        let validated = path_data.validated;
-        let status = path_data.local_status();
+        let path = self.path_state(path_id);
+        let validated = path.data.validated;
+        let status = path.local_status();
 
         // This is the core packet scheduling, whether this space ID may send
         // SpaceKind::Data frames.
@@ -1703,6 +1773,8 @@ impl Connection {
             }
 
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
+            // The packet can have a PATH_ABANDON that a new path ID waits for.
+            self.update_max_path_id(now);
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -2517,15 +2589,19 @@ impl Connection {
                 Timer::PerPath(path_id, timer) => {
                     match timer {
                         PathTimer::PathIdle => {
-                            match self.close_path_inner(now, path_id, PathAbandonReason::TimedOut) {
-                                Ok(()) => {}
-                                // The last open path stays: the connection idle timeout
-                                // governs it. The timer is still armed when the other path
-                                // goes, so this is no fault.
-                                Err(ClosePathError::LastOpenPath) => {
-                                    debug!("idle timer fired on the last open path");
+                            // The timer of an abandoned path can still be armed, and a handshake
+                            // has only one path. So a refusal is no fault.
+                            if self.is_only_established_path(path_id) {
+                                if let Some(path) = self.paths.get_mut(&path_id)
+                                    && !mem::replace(&mut path.idle.is_told, true)
+                                {
+                                    self.events
+                                        .push_back(Event::Path(PathEvent::Idle { id: path_id }));
                                 }
-                                Err(err) => warn!(?err, "failed closing path"),
+                            } else if let Err(err) =
+                                self.close_path_inner(now, path_id, PathAbandonReason::TimedOut)
+                            {
+                                debug!(?err, "the idle timer fired on a path that cannot end");
                             }
                         }
 
@@ -2592,7 +2668,12 @@ impl Connection {
                                     );
                                 }
                             }
-                            self.discard_path(path_id, now);
+                            if self.paths.contains_key(&path_id) {
+                                self.discard_path(path_id, now);
+                            } else {
+                                // See Self::abandon_unopened_path.
+                                self.end_path_id(now, path_id);
+                            }
                         }
                     }
                 }
@@ -2827,22 +2908,27 @@ impl Connection {
             return Err(MultipathNotNegotiated { _private: () });
         }
         self.max_concurrent_paths = count;
-
-        let in_use_count = self
-            .local_max_path_id
-            .next()
-            .saturating_sub(self.abandoned_paths.len())
-            .as_u32();
-        let extra_needed = count.get().saturating_sub(in_use_count);
-        let new_max_path_id = self.local_max_path_id.saturating_add(extra_needed);
-
-        self.set_max_path_id(now, new_max_path_id);
+        self.update_max_path_id(now);
 
         Ok(())
     }
 
+    /// Lets the peer use a new path ID in the place of an abandoned one. Returns whether the path
+    /// ended with this call: a path ends once.
+    fn end_path_id(&mut self, now: Instant, path_id: PathId) -> bool {
+        let ends_now = self.ended_paths.insert(path_id);
+        self.update_max_path_id(now);
+        ends_now
+    }
+
     /// If needed, issues a new MAX_PATH_ID frame and new CIDs for any newly allowed paths
-    fn set_max_path_id(&mut self, now: Instant, max_path_id: PathId) {
+    ///
+    /// The maximum never goes down. An ended path gives a new path ID only when no PATH_ABANDON
+    /// waits in its place, so the number of concurrent paths limits how many can wait.
+    fn update_max_path_id(&mut self, now: Instant) {
+        let waiting = self.spaces[SpaceId::Data].pending.path_abandon.len() as u32;
+        let max_path_id = PathId::from(self.max_concurrent_paths.get() - 1)
+            .saturating_add(self.ended_paths.len().saturating_sub(waiting));
         if max_path_id <= self.local_max_path_id {
             return;
         }
@@ -3560,14 +3646,15 @@ impl Connection {
     ///
     /// This is the next time a tail-loss probe should be sent.
     fn pto_time_and_space(&mut self, now: Instant, path_id: PathId) -> Option<(Instant, SpaceId)> {
-        let path = self.path(path_id)?;
+        let path_state = self.paths.get(&path_id)?;
+        let path = &path_state.data;
         let pto_count = path.pto_count;
 
         // Cap the maximum interval between two tail-loss probes.
         let max_interval = if path.rtt.get() > SLOW_RTT_THRESHOLD {
             // For slow links we want to increase the interval beyond 2s.
             (path.rtt.get() * 3) / 2
-        } else if let Some(idle) = path.idle_timeout.or(self.idle_timeout)
+        } else if let Some(idle) = path_state.idle_timeout.or(self.idle_timeout)
             && idle <= MIN_IDLE_FOR_FAST_PTO
         {
             // If the idle timeout is relatively low, cap at 1s so we get plenty of retries
@@ -3738,7 +3825,7 @@ impl Connection {
                 .filter(|path_id| !self.abandoned_paths.contains(path_id))
         };
         let mut carrying = open()
-            .filter(|path_id| self.path_data(*path_id).local_status() != PathStatus::Backup)
+            .filter(|path_id| self.path_state(*path_id).local_status() != PathStatus::Backup)
             .peekable();
         if carrying.peek().is_some() {
             self.max_pto_over_paths(space, carrying)
@@ -3807,7 +3894,7 @@ impl Connection {
         self.reset_idle_timeout(now, space_id);
         self.permit_idle_reset = true;
         self.reset_path_idle_timeout(now, space_id, path_id);
-        self.path_data_mut(path_id).permit_idle_reset = true;
+        self.path_state_mut(path_id).permit_idle_reset = true;
 
         // Do not process ECN for off-path packets. If this is a migration we'll get ECN
         // back once we've migrated.
@@ -3888,20 +3975,19 @@ impl Connection {
 
     /// Resets the idle timer of one path
     fn reset_path_idle_timeout(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
-        if let Some(timeout) = self.path_data(path_id).idle_timeout {
-            if self.state.is_closed() {
-                self.timers.stop(
-                    Timer::PerPath(path_id, PathTimer::PathIdle),
-                    self.qlog.with_time(now),
-                );
-            } else {
-                let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
-                self.timers.set(
-                    Timer::PerPath(path_id, PathTimer::PathIdle),
-                    now + dt,
-                    self.qlog.with_time(now),
-                );
+        let idle = IdlePeriod::new(now);
+        if let Some(timeout) = self.path_state(path_id).idle_timeout {
+            let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
+            let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
+            match idle.deadline(dt) {
+                Some(deadline) if !self.state.is_closed() => {
+                    self.timers.set(timer, deadline, self.qlog.with_time(now));
+                }
+                _ => self.timers.stop(timer, self.qlog.with_time(now)),
             }
+        }
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            path.idle = idle;
         }
     }
 
@@ -3912,17 +3998,17 @@ impl Connection {
         }
 
         if let Some(interval) = self.config.keep_alive_interval {
-            self.timers.set(
+            self.timers.set_or_stop(
                 Timer::Conn(ConnTimer::KeepAlive),
-                now + interval,
+                now.checked_add(interval),
                 self.qlog.with_time(now),
             );
         }
 
-        if let Some(interval) = self.path_data(path_id).keep_alive {
-            self.timers.set(
+        if let Some(interval) = self.path_state(path_id).keep_alive {
+            self.timers.set_or_stop(
                 Timer::PerPath(path_id, PathTimer::PathKeepAlive),
-                now + interval,
+                now.checked_add(interval),
                 self.qlog.with_time(now),
             );
         }
@@ -5351,6 +5437,20 @@ impl Connection {
                     error_code,
                 }) => {
                     span.record("path", tracing::field::display(&path_id));
+                    if self.is_multipath_negotiated() {
+                        // Ref <https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-4-2>
+                        if path_id > self.local_max_path_id {
+                            return Err(TransportError::PROTOCOL_VIOLATION(
+                                "PATH_ABANDON path identifier was larger than local maximum",
+                            ));
+                        }
+                        if !self.paths.contains_key(&path_id)
+                            && !self.abandoned_paths.contains(&path_id)
+                        {
+                            self.abandon_unopened_path(now, path_id, error_code.into());
+                            continue;
+                        }
+                    }
                     match self.close_path_inner(
                         now,
                         path_id,
@@ -5379,18 +5479,14 @@ impl Connection {
                     };
 
                     // Start draining the path if it still exists and hasn't started draining yet.
-                    if let Some(path) = self.paths.get_mut(&path_id)
-                        && !mem::replace(&mut path.data.draining, true)
-                    {
+                    if self.paths.contains_key(&path_id) && self.end_path_id(now, path_id) {
                         let ack_delay = self.ack_frequency.max_ack_delay_for_pto();
-                        let pto = path.data.rtt.pto_base() + ack_delay;
+                        let pto = self.path_data(path_id).rtt.pto_base() + ack_delay;
                         self.timers.set(
                             Timer::PerPath(path_id, PathTimer::PathDrained),
                             now + 3 * pto,
                             self.qlog.with_time(now),
                         );
-
-                        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
                     }
                 }
                 Frame::PathStatusAvailable(info) => {
@@ -5649,6 +5745,7 @@ impl Connection {
         path_id: PathId,
     ) {
         let is_multipath_negotiated = self.is_multipath_negotiated();
+        let mut has_established_path = false;
         let path = self
             .paths
             .get_mut(&path_id)
@@ -5682,6 +5779,7 @@ impl Connection {
                             addr: observed.socket_addr(),
                         }));
                     }
+                    has_established_path = true;
                 }
                 if let Some((_, ref mut prev)) = path.prev {
                     // If an on-path response was received while there is a
@@ -5706,6 +5804,9 @@ impl Connection {
             } => {
                 debug!(%sent_on, %current_path, %response, "ignoring valid PATH_RESPONSE");
             }
+        }
+        if has_established_path {
+            self.rearm_ended_idle_timers(now);
         }
     }
 
@@ -5918,7 +6019,7 @@ impl Connection {
             if attempt_to_recover {
                 recoverable_paths.push((*path_id, remote));
             } else {
-                non_recoverable_paths.push((*path_id, remote, path.data.local_status()))
+                non_recoverable_paths.push((*path_id, remote, path.local_status()))
             }
         }
 
@@ -6388,7 +6489,7 @@ impl Connection {
             let Some(path_id) = space.pending.path_status.pop_first() else {
                 break;
             };
-            let Some(path) = self.paths.get(&path_id).map(|path_state| &path_state.data) else {
+            let Some(path) = self.paths.get(&path_id) else {
                 trace!(%path_id, "discarding queued path status for unknown path");
                 continue;
             };
@@ -6707,11 +6808,13 @@ impl Connection {
         self.ack_frequency.peer_max_ack_delay = get_max_ack_delay(&params);
 
         let mut multipath_enabled = false;
-        if let (Some(local_max_path_id), Some(remote_max_path_id)) = (
+        if let (Some(max_concurrent_paths), Some(local_max_path_id), Some(remote_max_path_id)) = (
+            self.config.max_concurrent_multipath_paths,
             self.config.get_initial_max_path_id(),
             params.initial_max_path_id,
         ) {
             // multipath is enabled, register the local and remote maximums
+            self.max_concurrent_paths = max_concurrent_paths;
             self.local_max_path_id = local_max_path_id;
             self.remote_max_path_id = remote_max_path_id;
             let initial_max_path_id = local_max_path_id.min(remote_max_path_id);
@@ -6852,6 +6955,12 @@ impl Connection {
             .saturating_sub(path.in_flight.bytes)
     }
 
+    /// Sends PATH_ABANDON for a path id that no path of this side has.
+    #[cfg(test)]
+    pub(crate) fn send_path_abandon(&mut self, path_id: PathId) {
+        self.abandon_path_id(path_id, TransportErrorCode::NO_ERROR);
+    }
+
     /// Whether no timers but keepalive, idle, rtt, pushnewcid, and key discard are running
     #[cfg(test)]
     pub(crate) fn is_idle(&self) -> bool {
@@ -6908,15 +7017,15 @@ impl Connection {
     /// Instruct the peer to replace previously issued CIDs by sending a NEW_CONNECTION_ID frame
     /// with updated `retire_prior_to` field set to `v`
     #[cfg(test)]
-    pub(crate) fn rotate_local_cid(&mut self, v: u64, now: Instant) {
+    pub(crate) fn rotate_local_cid(&mut self, path_id: PathId, v: u64, now: Instant) {
         let n = self
             .local_cid_state
-            .get_mut(&PathId::ZERO)
+            .get_mut(&path_id)
             .unwrap()
             .assign_retire_seq(v);
         debug_assert!(!self.state.is_drained()); // requirement for endpoint_events
         self.endpoint_events
-            .push_back(EndpointEventInner::NeedIdentifiers(PathId::ZERO, now, n));
+            .push_back(EndpointEventInner::NeedIdentifiers(path_id, now, n));
     }
 
     /// Check the current active remote CID sequence for `PathId::ZERO`
@@ -7082,7 +7191,7 @@ impl Connection {
     /// Handle new path status information: PATH_STATUS_AVAILABLE, PATH_STATUS_BACKUP
     fn on_path_status(&mut self, path_id: PathId, status: PathStatus, status_seq_no: VarInt) {
         if let Some(path) = self.paths.get_mut(&path_id) {
-            path.data.status.remote_update(status, status_seq_no);
+            path.status.remote_update(status, status_seq_no);
         } else {
             debug!("PATH_STATUS_AVAILABLE received unknown path {:?}", path_id);
         }
@@ -7256,8 +7365,10 @@ impl AbandonedPaths {
     }
 
     /// Adds another abandoned path.
-    fn insert(&mut self, val: PathId) {
-        self.0.insert_one(val.as_u32());
+    ///
+    /// Returns whether the set did not hold it.
+    fn insert(&mut self, val: PathId) -> bool {
+        self.0.insert_one(val.as_u32())
     }
 }
 

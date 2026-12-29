@@ -974,6 +974,15 @@ impl Endpoint {
         self.index.connection_ids.len()
     }
 
+    /// The number of reset tokens that all connections together have.
+    #[cfg(test)]
+    pub(crate) fn known_reset_tokens(&self) -> usize {
+        self.connections
+            .iter()
+            .map(|(_, conn)| conn.reset_token.len())
+            .sum()
+    }
+
     /// Whether we've used up 3/4 of the available CID space
     ///
     /// We leave some space unused so that `new_cid` can be relied upon to finish quickly. We don't

@@ -31,7 +31,7 @@ use crate::{
 };
 
 pub(super) const DEFAULT_MTU: usize = 1452;
-const MAX_MULTIPATH_PATHS: u32 = 3;
+pub(super) const MAX_MULTIPATH_PATHS: u32 = 3;
 const MAX_QNT_ADDRS: u8 = 8;
 
 #[derive(Debug)]

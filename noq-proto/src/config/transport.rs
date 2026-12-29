@@ -400,9 +400,11 @@ impl TransportConfig {
 
     /// Sets a default per-path maximum idle timeout
     ///
-    /// If the path is idle for this long the path will be abandoned. Bear in mind this will
-    /// interact with the [`TransportConfig::max_idle_timeout`], if the last path is
-    /// abandoned the entire connection will be closed.
+    /// If the path is idle for this long the path will be abandoned. The only established path of
+    /// a connection stays open, and the application gets [`PathEvent::Idle`] for it. The
+    /// [`TransportConfig::max_idle_timeout`] ends such a connection.
+    ///
+    /// [`PathEvent::Idle`]: crate::PathEvent::Idle
     ///
     /// You can also change this using [`Connection::set_path_max_idle_timeout`] for
     /// existing paths.
