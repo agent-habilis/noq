@@ -3978,17 +3978,17 @@ impl Connection {
         }
 
         if let Some(interval) = self.config.keep_alive_interval {
-            self.timers.set(
+            self.timers.set_or_stop(
                 Timer::Conn(ConnTimer::KeepAlive),
-                now + interval,
+                now.checked_add(interval),
                 self.qlog.with_time(now),
             );
         }
 
         if let Some(interval) = self.path_data(path_id).keep_alive {
-            self.timers.set(
+            self.timers.set_or_stop(
                 Timer::PerPath(path_id, PathTimer::PathKeepAlive),
-                now + interval,
+                now.checked_add(interval),
                 self.qlog.with_time(now),
             );
         }

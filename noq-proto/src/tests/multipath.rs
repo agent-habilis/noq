@@ -882,6 +882,30 @@ fn an_idle_timeout_that_no_clock_reaches_ends_no_path() -> TestResult {
     Ok(())
 }
 
+/// A keep-alive interval can be so long that its end is no [`Instant`]. It then sends nothing, and it
+/// ends the shorter interval before it.
+#[test]
+fn a_keep_alive_interval_that_no_clock_reaches_sends_nothing() -> TestResult {
+    let _guard = subscribe();
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .keep_alive_interval(Some(Duration::MAX));
+    let mut pair = builder.connect();
+    for interval in [Duration::from_secs(1), Duration::MAX] {
+        pair.set_path_keep_alive_interval(Client, PathId::ZERO, Some(interval))?;
+        pair.ping_path(Client, PathId::ZERO)?;
+        pair.drive();
+    }
+
+    let sent = pair.stats(Client).frame_tx.ping;
+    pair.time += Duration::from_secs(5);
+    pair.drive();
+
+    assert_eq!(pair.stats(Client).frame_tx.ping, sent, "a keep-alive");
+    Ok(())
+}
+
 /// The first packet of a path can arrive after its PATH_ABANDON. It opens nothing.
 ///
 /// The endpoint still knows the CID of the packet, so it gives no stateless reset.
