@@ -703,8 +703,8 @@ impl Connection {
             if self.timers.get(timer).is_none()
                 && let Some(path) = self.paths.get(&path_id)
                 && let Some(timeout) = path.data.idle_timeout
+                && let Some(deadline) = path.idle.deadline(timeout)
             {
-                let deadline = path.idle.since + timeout;
                 self.timers.set(timer, deadline, self.qlog.with_time(now));
             }
         }
@@ -928,7 +928,7 @@ impl Connection {
             .get_mut(&path_id)
             .ok_or(ClosedPath { _private: () })?;
         let prev = mem::replace(&mut path.data.idle_timeout, timeout);
-        let deadline = timeout.map(|timeout| path.idle.since + timeout);
+        let deadline = timeout.and_then(|timeout| path.idle.deadline(timeout));
 
         // Adjust the PathIdle timer, accounting for already-elapsed idle time.
         if !self.state.is_closed() {
@@ -3955,23 +3955,19 @@ impl Connection {
 
     /// Resets the idle timer of one path
     fn reset_path_idle_timeout(&mut self, now: Instant, space: SpaceKind, path_id: PathId) {
-        if let Some(path) = self.paths.get_mut(&path_id) {
-            path.idle = IdlePeriod::new(now);
-        }
+        let idle = IdlePeriod::new(now);
         if let Some(timeout) = self.path_data(path_id).idle_timeout {
-            if self.state.is_closed() {
-                self.timers.stop(
-                    Timer::PerPath(path_id, PathTimer::PathIdle),
-                    self.qlog.with_time(now),
-                );
-            } else {
-                let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
-                self.timers.set(
-                    Timer::PerPath(path_id, PathTimer::PathIdle),
-                    now + dt,
-                    self.qlog.with_time(now),
-                );
+            let timer = Timer::PerPath(path_id, PathTimer::PathIdle);
+            let dt = cmp::max(timeout, 3 * self.pto(space, path_id));
+            match idle.deadline(dt) {
+                Some(deadline) if !self.state.is_closed() => {
+                    self.timers.set(timer, deadline, self.qlog.with_time(now));
+                }
+                _ => self.timers.stop(timer, self.qlog.with_time(now)),
             }
+        }
+        if let Some(path) = self.paths.get_mut(&path_id) {
+            path.idle = idle;
         }
     }
 

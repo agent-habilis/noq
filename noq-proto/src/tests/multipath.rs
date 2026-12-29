@@ -861,6 +861,27 @@ fn a_path_that_ended_gives_one_path_id() -> TestResult {
     Ok(())
 }
 
+/// An idle timeout can be so long that its deadline is no [`Instant`]. The path then never ends by it.
+#[test]
+fn an_idle_timeout_that_no_clock_reaches_ends_no_path() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = ConnPair::builder().enable_multipath().connect();
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, Some(Duration::from_secs(1)))?;
+    pair.drive();
+
+    pair.set_path_max_idle_timeout(Client, PathId::ZERO, Some(Duration::MAX))?;
+    pair.ping_path(Client, PathId::ZERO)?;
+    pair.drive();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    pair.open_path(Client, network_path, PathStatus::Available)?;
+    pair.drive();
+    pair.time += Duration::from_secs(5);
+    pair.drive();
+
+    assert_matches!(pair.path_status(Client, PathId::ZERO), Ok(_));
+    Ok(())
+}
+
 /// The first packet of a path can arrive after its PATH_ABANDON. It opens nothing.
 ///
 /// The endpoint still knows the CID of the packet, so it gives no stateless reset.

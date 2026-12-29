@@ -142,6 +142,12 @@ impl IdlePeriod {
             is_told: false,
         }
     }
+
+    /// When the period is as long as `timeout`. `None` if no [`Instant`] can hold that time: it
+    /// never comes.
+    pub(super) fn deadline(&self, timeout: Duration) -> Option<Instant> {
+        self.since.checked_add(timeout)
+    }
 }
 
 #[derive(Debug)]
