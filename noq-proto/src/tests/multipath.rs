@@ -15,8 +15,8 @@ use crate::{
     RandomConnectionIdGenerator, ServerConfig, Side::*, TransportConfig, cid_queue::CidQueue,
 };
 use crate::{
-    ClosePathError, ConnectionError, Dir, Event, PathAbandonReason, PathEvent, StreamEvent,
-    TransportErrorCode, n0_nat_traversal,
+    ClosePathError, ConnectionError, Dir, Event, PathAbandonReason, PathError, PathEvent,
+    StreamEvent, TransportErrorCode, n0_nat_traversal,
 };
 
 use super::util::{
@@ -807,6 +807,57 @@ fn the_ids_of_paths_that_never_opened_limit_the_abandons_of_a_peer() -> TestResu
             );
         }
     }
+    Ok(())
+}
+
+/// The paths of the client after path 1 ended and the server set its limit again before the drain of
+/// that path ended.
+fn paths_after_one_ended(opened: bool) -> TestResult<Vec<PathId>> {
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(MAX_PATHS * 3);
+    let mut pair = builder.connect();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    let ended = PathId::from(1u8);
+    if opened {
+        pair.open_path(Client, network_path, PathStatus::Available)?;
+        pair.drive();
+        pair.close_path(Server, ended, 0u8.into())?;
+    } else {
+        pair.conn_mut(Client).send_path_abandon(ended);
+        pair.drive_client();
+        pair.advance_time();
+        pair.drive_server();
+    }
+    pair.set_max_concurrent_paths(Server, MAX_PATHS)?;
+    pair.drive();
+    pair.time += Duration::from_secs(5);
+    pair.drive();
+
+    let mut paths = vec![PathId::ZERO];
+    let refusal = loop {
+        match pair.open_path(Client, network_path, PathStatus::Available) {
+            Ok(path_id) => paths.push(path_id),
+            Err(err) => break err,
+        }
+        pair.drive();
+    };
+    assert_eq!(refusal, PathError::MaxPathIdReached, "{paths:?}");
+    Ok(paths)
+}
+
+/// A path that ended gives the peer 1 new path id, also when the limit is set again before the peer
+/// may use it.
+#[test]
+fn a_path_that_ended_gives_one_path_id() -> TestResult {
+    let _guard = subscribe();
+    let paths = [0u8, 2, 3].map(PathId::from).to_vec();
+    assert_eq!(
+        [paths_after_one_ended(false)?, paths_after_one_ended(true)?],
+        [paths.clone(), paths],
+        "the path that ended never opened, and was open"
+    );
     Ok(())
 }
 

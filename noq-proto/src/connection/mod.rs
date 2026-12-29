@@ -282,6 +282,8 @@ pub struct Connection {
     /// when multipath is disabled this will be set to 1, it is not used in that case
     /// though.
     max_concurrent_paths: NonZeroU32,
+    /// The abandoned paths that ended: the peer may use a new path ID for each
+    ended_paths: AbandonedPaths,
     /// Local maximum [`PathId`] to be used
     ///
     /// This is initially set to [`TransportConfig::get_initial_max_path_id`] when multipath
@@ -438,6 +440,7 @@ impl Connection {
 
             // peer params are not yet known, so multipath is not enabled
             max_concurrent_paths: NonZeroU32::MIN,
+            ended_paths: Default::default(),
             local_max_path_id: PathId::ZERO,
             remote_max_path_id: PathId::ZERO,
             max_path_id_with_cids: PathId::ZERO,
@@ -2652,10 +2655,7 @@ impl Connection {
                                 self.discard_path(path_id, now);
                             } else {
                                 // See Self::abandon_unopened_path.
-                                self.set_max_path_id(
-                                    now,
-                                    self.local_max_path_id.saturating_add(1u8),
-                                );
+                                self.end_path_id(now, path_id);
                             }
                         }
                     }
@@ -2891,22 +2891,25 @@ impl Connection {
             return Err(MultipathNotNegotiated { _private: () });
         }
         self.max_concurrent_paths = count;
-
-        let in_use_count = self
-            .local_max_path_id
-            .next()
-            .saturating_sub(self.abandoned_paths.len())
-            .as_u32();
-        let extra_needed = count.get().saturating_sub(in_use_count);
-        let new_max_path_id = self.local_max_path_id.saturating_add(extra_needed);
-
-        self.set_max_path_id(now, new_max_path_id);
+        self.update_max_path_id(now);
 
         Ok(())
     }
 
+    /// Lets the peer use a new path ID in the place of an abandoned one. Returns whether the path
+    /// ended with this call: a path ends once.
+    fn end_path_id(&mut self, now: Instant, path_id: PathId) -> bool {
+        let ends_now = self.ended_paths.insert(path_id);
+        self.update_max_path_id(now);
+        ends_now
+    }
+
     /// If needed, issues a new MAX_PATH_ID frame and new CIDs for any newly allowed paths
-    fn set_max_path_id(&mut self, now: Instant, max_path_id: PathId) {
+    ///
+    /// The maximum never goes down.
+    fn update_max_path_id(&mut self, now: Instant) {
+        let max_path_id = PathId::from(self.max_concurrent_paths.get() - 1)
+            .saturating_add(self.ended_paths.len());
         if max_path_id <= self.local_max_path_id {
             return;
         }
@@ -5460,18 +5463,14 @@ impl Connection {
                     };
 
                     // Start draining the path if it still exists and hasn't started draining yet.
-                    if let Some(path) = self.paths.get_mut(&path_id)
-                        && !mem::replace(&mut path.data.draining, true)
-                    {
+                    if self.paths.contains_key(&path_id) && self.end_path_id(now, path_id) {
                         let ack_delay = self.ack_frequency.max_ack_delay_for_pto();
-                        let pto = path.data.rtt.pto_base() + ack_delay;
+                        let pto = self.path_data(path_id).rtt.pto_base() + ack_delay;
                         self.timers.set(
                             Timer::PerPath(path_id, PathTimer::PathDrained),
                             now + 3 * pto,
                             self.qlog.with_time(now),
                         );
-
-                        self.set_max_path_id(now, self.local_max_path_id.saturating_add(1u8));
                     }
                 }
                 Frame::PathStatusAvailable(info) => {
@@ -6793,11 +6792,13 @@ impl Connection {
         self.ack_frequency.peer_max_ack_delay = get_max_ack_delay(&params);
 
         let mut multipath_enabled = false;
-        if let (Some(local_max_path_id), Some(remote_max_path_id)) = (
+        if let (Some(max_concurrent_paths), Some(local_max_path_id), Some(remote_max_path_id)) = (
+            self.config.max_concurrent_multipath_paths,
             self.config.get_initial_max_path_id(),
             params.initial_max_path_id,
         ) {
             // multipath is enabled, register the local and remote maximums
+            self.max_concurrent_paths = max_concurrent_paths;
             self.local_max_path_id = local_max_path_id;
             self.remote_max_path_id = remote_max_path_id;
             let initial_max_path_id = local_max_path_id.min(remote_max_path_id);
@@ -7348,8 +7349,10 @@ impl AbandonedPaths {
     }
 
     /// Adds another abandoned path.
-    fn insert(&mut self, val: PathId) {
-        self.0.insert_one(val.as_u32());
+    ///
+    /// Returns whether the set did not hold it.
+    fn insert(&mut self, val: PathId) -> bool {
+        self.0.insert_one(val.as_u32())
     }
 }
 

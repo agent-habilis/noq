@@ -284,14 +284,6 @@ pub(super) struct PathData {
     /// [`Connection::permit_idle_reset`](super::Connection).
     pub(super) permit_idle_reset: bool,
 
-    /// Whether we're currently draining the path after having abandoned it.
-    ///
-    /// This should only be true when a path discard timer is armed, and after the path was
-    /// abandoned (and added to the abandoned_paths set).
-    ///
-    /// This will only ever be set from false to true.
-    pub(super) draining: bool,
-
     /// Snapshot of the qlog recovery metrics
     #[cfg(feature = "qlog")]
     recovery_metrics: RecoveryMetrics,
@@ -361,7 +353,6 @@ impl PathData {
             idle_timeout: config.default_path_max_idle_timeout,
             keep_alive: config.default_path_keep_alive_interval,
             permit_idle_reset: true,
-            draining: false,
             #[cfg(feature = "qlog")]
             recovery_metrics: RecoveryMetrics::default(),
             generation,
@@ -409,7 +400,6 @@ impl PathData {
             idle_timeout: prev.idle_timeout,
             keep_alive: prev.keep_alive,
             permit_idle_reset: true,
-            draining: false,
             #[cfg(feature = "qlog")]
             recovery_metrics: prev.recovery_metrics.clone(),
             generation,
