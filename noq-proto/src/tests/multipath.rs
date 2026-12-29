@@ -810,6 +810,108 @@ fn the_ids_of_paths_that_never_opened_limit_the_abandons_of_a_peer() -> TestResu
     Ok(())
 }
 
+/// The number of path IDs above 0 that the client may use at the start.
+const FIRST_PATH_IDS: u32 = MAX_MULTIPATH_PATHS - 1;
+
+/// More than the time in which an abandoned path is drained.
+const DRAINED: Duration = Duration::from_secs(5);
+
+/// The client abandons a path that never opened, and gets nothing from the server for `time`.
+fn abandon_with_no_reply(pair: &mut ConnPair, path_id: u32, time: Duration) {
+    pair.conn_mut(Client)
+        .send_path_abandon(PathId::from(path_id));
+    for wait in [Duration::ZERO, time] {
+        pair.time += wait;
+        pair.drive_client();
+        pair.advance_time();
+        pair.drive_server();
+        pair.client.inbound.clear();
+    }
+}
+
+/// A pair with no idle timeout, whose client allows the server more path IDs than it gets.
+fn pair_that_waits() -> ConnPair {
+    let mut builder = ConnPair::builder().enable_multipath();
+    builder.server_transport_cfg.max_idle_timeout = None;
+    builder.client_transport_cfg.max_idle_timeout = None;
+    builder
+        .client_transport_cfg
+        .max_concurrent_multipath_paths(MAX_MULTIPATH_PATHS * 3);
+    let mut pair = builder.connect();
+    pair.drive();
+    pair
+}
+
+/// A pair whose server cannot validate the address of the client, so the PATH_ABANDON for each path
+/// ID that the client may use waits there.
+fn pair_with_abandons_that_wait() -> ConnPair {
+    let mut pair = pair_that_waits();
+    pair.routes.as_basic_mut().passive_migration(Client);
+    for path_id in 1..=FIRST_PATH_IDS {
+        abandon_with_no_reply(&mut pair, path_id, DRAINED);
+        assert!(!pair.is_closed(Server), "the client may use {path_id}");
+    }
+    pair
+}
+
+/// A path ID that ended gives no new one while the PATH_ABANDON for it waits to be sent.
+#[test]
+fn an_abandon_that_waits_gives_no_new_path_id() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_abandons_that_wait();
+    abandon_with_no_reply(&mut pair, FIRST_PATH_IDS + 1, DRAINED);
+    assert!(pair.is_closed(Server), "the server allowed one more ID");
+    while let Some(event) = pair.poll(Server) {
+        if let Event::ConnectionLost { reason } = event {
+            assert_matches!(
+                reason,
+                ConnectionError::TransportError(error)
+                    if error.code == TransportErrorCode::PROTOCOL_VIOLATION
+            );
+            return Ok(());
+        }
+    }
+    panic!("the server tells why it closed the connection");
+}
+
+/// The client gets the new path IDs as soon as the server can send again: one for each that ended.
+#[test]
+fn an_abandon_that_is_sent_gives_a_new_path_id() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_with_abandons_that_wait();
+    pair.routes.as_basic_mut().passive_migration(Client);
+    pair.ping(Client);
+    pair.drive();
+    let network_path = FourTuple::from_remote(pair.routes.public_server_addr());
+    for n in 1..=FIRST_PATH_IDS {
+        let path_id = pair.open_path(Client, network_path, PathStatus::Available)?;
+        assert_eq!(path_id, PathId::from(FIRST_PATH_IDS + n));
+        pair.drive();
+    }
+    let more = pair.open_path(Client, network_path, PathStatus::Available);
+    assert_eq!(more, Err(PathError::MaxPathIdReached));
+    Ok(())
+}
+
+/// The client may use each path ID that it got, also while a later PATH_ABANDON waits.
+#[test]
+fn an_abandon_that_waits_takes_no_path_id_back() -> TestResult {
+    let _guard = subscribe();
+    let mut pair = pair_that_waits();
+    pair.conn_mut(Client).send_path_abandon(PathId::from(1u8));
+    pair.drive();
+    pair.time += DRAINED;
+    pair.drive();
+    let new = FIRST_PATH_IDS + 1;
+
+    pair.routes.as_basic_mut().passive_migration(Client);
+    for path_id in 2..=new {
+        abandon_with_no_reply(&mut pair, path_id, Duration::ZERO);
+        assert!(!pair.is_closed(Server), "the client may use {path_id}");
+    }
+    Ok(())
+}
+
 /// The endpoint forgets the reset token of a path that the peer abandoned, also if the path never
 /// opened here.
 #[test]

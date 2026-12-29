@@ -282,7 +282,8 @@ pub struct Connection {
     /// when multipath is disabled this will be set to 1, it is not used in that case
     /// though.
     max_concurrent_paths: NonZeroU32,
-    /// The abandoned paths that ended: the peer may use a new path ID for each
+    /// The abandoned paths that ended: the peer may use a new path ID for each whose PATH_ABANDON
+    /// is sent, see [`Connection::update_max_path_id`]
     ended_paths: AbandonedPaths,
     /// Local maximum [`PathId`] to be used
     ///
@@ -1772,6 +1773,8 @@ impl Connection {
             }
 
             self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
+            // The packet can have a PATH_ABANDON that a new path ID waits for.
+            self.update_max_path_id(now);
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -2920,10 +2923,12 @@ impl Connection {
 
     /// If needed, issues a new MAX_PATH_ID frame and new CIDs for any newly allowed paths
     ///
-    /// The maximum never goes down.
+    /// The maximum never goes down. An ended path gives a new path ID only when no PATH_ABANDON
+    /// waits in its place, so the number of concurrent paths limits how many can wait.
     fn update_max_path_id(&mut self, now: Instant) {
+        let waiting = self.spaces[SpaceId::Data].pending.path_abandon.len() as u32;
         let max_path_id = PathId::from(self.max_concurrent_paths.get() - 1)
-            .saturating_add(self.ended_paths.len());
+            .saturating_add(self.ended_paths.len().saturating_sub(waiting));
         if max_path_id <= self.local_max_path_id {
             return;
         }
