@@ -116,6 +116,11 @@ impl PartialDecode {
         self.plain_header.dst_cid()
     }
 
+    /// The source Connection ID of the packet, if its header has one
+    pub(crate) fn src_cid(&self) -> Option<ConnectionId> {
+        self.plain_header.src_cid()
+    }
+
     /// Length of QUIC packet being decoded
     #[allow(unreachable_pub)] // fuzzing only
     pub fn len(&self) -> usize {
@@ -635,6 +640,18 @@ impl ProtectedHeader {
             &Retry { dst_cid, .. } => dst_cid,
             &Short { dst_cid, .. } => dst_cid,
             &VersionNegotiate { dst_cid, .. } => dst_cid,
+        }
+    }
+
+    /// The source Connection ID of the packet, if its header has one
+    fn src_cid(&self) -> Option<ConnectionId> {
+        use ProtectedHeader::*;
+        match self {
+            Initial(header) => Some(header.src_cid),
+            &Long { src_cid, .. } => Some(src_cid),
+            &Retry { src_cid, .. } => Some(src_cid),
+            Short { .. } => None,
+            &VersionNegotiate { src_cid, .. } => Some(src_cid),
         }
     }
 

@@ -4455,6 +4455,11 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        if self.has_other_handshake_cid(&partial_decode) {
+            debug!("discarding packet with mismatched remote CID");
+            return;
+        }
+
         // A reordered flight of the server can bring a packet ahead of the packet that gives its
         // keys. Keep it, as a drop costs a loss detection of the server.
         if self.side.is_client()
@@ -4502,6 +4507,28 @@ impl Connection {
                 ),
             }
         }
+    }
+
+    /// Whether the peer of this handshake uses another source Connection ID than `packet`
+    ///
+    /// Such a packet is dropped before it has any effect. The keys of an Initial packet do not tell
+    /// who sent it. See <https://www.rfc-editor.org/rfc/rfc9000.html#section-7.2>.
+    fn has_other_handshake_cid(&self, packet: &PartialDecode) -> bool {
+        let is_known = self
+            .state
+            .as_handshake()
+            .is_some_and(|hs| hs.remote_cid_set);
+        is_known
+            && packet
+                .src_cid()
+                .is_some_and(|cid| cid != self.remote_handshake_cid)
+    }
+
+    /// The source Connection IDs of the packets that wait for keys
+    #[cfg(test)]
+    pub(crate) fn undecryptable_cids(&self) -> Vec<ConnectionId> {
+        let waiting = self.undecryptable.iter();
+        waiting.filter_map(|early| early.packet.src_cid()).collect()
     }
 
     /// How many packets wait for keys of a later packet number space
@@ -4956,13 +4983,6 @@ impl Connection {
                 ..
             } => {
                 debug_assert_eq!(path_id, PathId::ZERO);
-                if remote_cid != self.remote_handshake_cid {
-                    debug!(
-                        "discarding packet with mismatched remote CID: {} != {}",
-                        self.remote_handshake_cid, remote_cid
-                    );
-                    return Ok(());
-                }
                 self.on_path_validated(path_id);
 
                 self.process_early_payload(now, path_id, packet, qlog)?;
@@ -5056,12 +5076,6 @@ impl Connection {
                     self.original_remote_cid = remote_cid;
                     state.remote_cid_set = true;
                     self.state.move_to_handshake(state);
-                } else if remote_cid != self.remote_handshake_cid {
-                    debug!(
-                        "discarding packet with mismatched remote CID: {} != {}",
-                        self.remote_handshake_cid, remote_cid
-                    );
-                    return Ok(());
                 }
 
                 let starting_space = self.highest_space;
