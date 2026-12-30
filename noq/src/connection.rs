@@ -269,7 +269,23 @@ impl Future for ConnectionDriver {
             conn.terminate(e, &self.0.shared);
             return Poll::Ready(Ok(()));
         }
-        let mut keep_going = conn.drive_transmit(cx)?;
+        let mut keep_going = match conn.drive_transmit(cx) {
+            Ok(keep_going) => keep_going,
+            Err(e) => {
+                // No driver stays after this, so the connection ends here: the endpoint frees it,
+                // and every handle learns that it is lost.
+                conn.drain_now();
+                conn.forward_endpoint_events();
+                conn.forward_app_events(&self.0.shared);
+                // A connection that was closed already keeps the reason it had.
+                if conn.error.is_none() {
+                    let code = TransportErrorCode::INTERNAL_ERROR;
+                    let reason = TransportError::new(code, e.to_string());
+                    conn.terminate(reason.into(), &self.0.shared);
+                }
+                return Poll::Ready(Err(e));
+            }
+        };
         // If a timer expires, there might be more to transmit. When we transmit something, we
         // might need to reset a timer. Hence, we must loop until neither happens.
         keep_going |= conn.drive_timer(cx);
@@ -1711,6 +1727,22 @@ impl State {
         }
 
         Ok(false)
+    }
+
+    /// Drains the connection at once, for a driver that can no longer send.
+    ///
+    /// A closed connection waits for its close timer, so that packets still in flight find it. No
+    /// driver stays to run that timer, so it fires here, ahead of its time.
+    fn drain_now(&mut self) {
+        self.inner
+            .close(self.runtime.now(), 0u32.into(), Bytes::new());
+        // Ends: a closed connection has its close timer armed, and each pass consumes a timer.
+        while !self.inner.is_drained() {
+            let Some(deadline) = self.inner.poll_timeout() else {
+                break;
+            };
+            self.inner.handle_timeout(deadline);
+        }
     }
 
     fn forward_endpoint_events(&mut self) {

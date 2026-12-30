@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use crate::runtime::{AsyncTimer, AsyncUdpSocket, TokioRuntime};
+use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime as _, TokioRuntime, UdpSender};
 use crate::{Duration, Instant};
 use bytes::Bytes;
 use proto::{
@@ -38,7 +38,10 @@ use tracing::instrument::Instrument as _;
 use tracing::{error_span, info, info_span};
 use tracing_subscriber::EnvFilter;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, Endpoint, EndpointConfig, ReadError, RecvStream, SendStream, TransportConfig,
+    WriteError,
+};
 
 /// Detect if running under Wine (test helper).
 ///
@@ -300,6 +303,242 @@ async fn ip_blocking() {
         }
     );
     server_task.abort();
+}
+
+/// A socket whose sends to `peer` fail once `broken` is set
+#[derive(Debug)]
+struct BreakableSocket {
+    inner: Box<dyn AsyncUdpSocket>,
+    peer: SocketAddr,
+    broken: Arc<AtomicBool>,
+}
+
+impl AsyncUdpSocket for BreakableSocket {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(BreakableSender {
+            inner: self.inner.create_sender(),
+            peer: self.peer,
+            broken: self.broken.clone(),
+        })
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+#[derive(Debug)]
+struct BreakableSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    peer: SocketAddr,
+    broken: Arc<AtomicBool>,
+}
+
+impl UdpSender for BreakableSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if transmit.destination == self.peer && self.broken.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        }
+        self.inner.as_mut().poll_send(transmit, cx)
+    }
+}
+
+/// A server that keeps each connection open
+fn serve(factory: &EndpointFactory) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let server = factory.endpoint("server");
+    let address = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut connections = Vec::new();
+        while let Some(incoming) = server.accept().await {
+            // The handshake of a client that cannot send does not finish.
+            if let Ok(connection) = incoming.await {
+                connections.push(connection);
+            }
+        }
+    });
+    (address, task)
+}
+
+/// A client whose sends to `peer` can be made to fail
+fn breakable_client(factory: &EndpointFactory, peer: SocketAddr) -> (Endpoint, Arc<AtomicBool>) {
+    let broken = Arc::new(AtomicBool::new(false));
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let client = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        Box::new(BreakableSocket {
+            inner: TokioRuntime.wrap_udp_socket(socket).unwrap(),
+            peer,
+            broken: broken.clone(),
+        }),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    let mut roots = RootCertStore::empty();
+    roots.add(factory.cert.cert.der().clone()).unwrap();
+    client
+        .set_default_client_config(ClientConfig::with_root_certificates(Arc::new(roots)).unwrap());
+    (client, broken)
+}
+
+/// Fails the test if `future` is still pending long before any idle timeout
+async fn soon<F: Future>(what: &str, future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(2), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} is still pending"))
+}
+
+#[tokio::test]
+async fn send_error_ends_the_connection_for_all_handles() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    // With a second handle, dropping the handle of the driver closes nothing.
+    let reader = connection.clone();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    let read = tokio::spawn(async move { recv.read(&mut [0; 1]).await });
+    let accept = tokio::spawn(async move { reader.accept_uni().await.map(|_| ()) });
+    tokio::task::yield_now().await;
+
+    broken.store(true, Ordering::SeqCst);
+    connection
+        .send_datagram(Bytes::from_static(b"lost"))
+        .unwrap();
+
+    let reason = soon("closed()", connection.closed()).await;
+    assert!(
+        matches!(&reason, ConnectionError::TransportError(e)
+            if e.code == proto::TransportErrorCode::INTERNAL_ERROR),
+        "{reason:?}"
+    );
+    assert_eq!(connection.close_reason(), Some(reason.clone()));
+    assert_eq!(
+        soon("the read", read).await.unwrap(),
+        Err(ReadError::ConnectionLost(reason.clone()))
+    );
+    assert_eq!(
+        soon("accept_uni()", accept).await.unwrap(),
+        Err(reason.clone())
+    );
+    assert_eq!(
+        soon("the write", send.write(b"x")).await,
+        Err(WriteError::ConnectionLost(reason))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_error_frees_the_connection_in_the_endpoint() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    broken.store(true, Ordering::SeqCst);
+    connection
+        .send_datagram(Bytes::from_static(b"lost"))
+        .unwrap();
+
+    // The handle stays alive: the endpoint must not wait for it.
+    soon("wait_all_draining()", client.wait_all_draining()).await;
+    soon("wait_idle()", client.wait_idle()).await;
+    assert_eq!(client.open_connections(), 0);
+    drop(connection);
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_error_leaves_the_endpoint_to_other_connections() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (other_address, other_server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+    let other = client
+        .connect(other_address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+
+    broken.store(true, Ordering::SeqCst);
+    connection
+        .send_datagram(Bytes::from_static(b"lost"))
+        .unwrap();
+    soon("closed()", connection.closed()).await;
+    soon("the slot of the lost connection", async {
+        while client.open_connections() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let new = client.connect(other_address, "localhost").unwrap();
+    // A whole handshake can be slow on a loaded runner.
+    tokio::time::timeout(Duration::from_secs(30), new)
+        .await
+        .expect("the new connection is still pending")
+        .unwrap();
+    assert_eq!(other.close_reason(), None);
+    server.abort();
+    other_server.abort();
+}
+
+#[tokio::test]
+async fn send_error_after_close_keeps_the_reason_and_frees_the_connection() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    broken.store(true, Ordering::SeqCst);
+    connection.close(0u32.into(), b"done");
+
+    soon("wait_all_draining()", client.wait_all_draining()).await;
+    soon("wait_idle()", client.wait_idle()).await;
+    assert_eq!(client.open_connections(), 0);
+    assert_eq!(
+        connection.close_reason(),
+        Some(ConnectionError::LocallyClosed)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_error_in_the_handshake_fails_the_connect() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    broken.store(true, Ordering::SeqCst);
+
+    let connecting = client.connect(address, "localhost").unwrap();
+    let result = soon("the connect", connecting).await;
+    assert!(
+        matches!(&result, Err(ConnectionError::TransportError(e))
+            if e.code == proto::TransportErrorCode::INTERNAL_ERROR),
+        "{result:?}"
+    );
+    soon("wait_idle()", client.wait_idle()).await;
+    server.abort();
 }
 
 /// Construct an endpoint suitable for connecting to itself
