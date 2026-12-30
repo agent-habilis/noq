@@ -1,28 +1,26 @@
-use std::{
-    collections::{HashMap, hash_map},
+use alloc::{boxed::Box, string::String, sync::Arc, vec, vec::Vec};
+use core::{
     convert::TryFrom,
     fmt, mem,
     net::{IpAddr, SocketAddr},
     ops::{Index, IndexMut},
-    sync::Arc,
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rand::{Rng, RngExt, SeedableRng, rngs::StdRng};
-use rustc_hash::FxHashMap;
 use slab::Slab;
 use thiserror::Error;
 use tracing::{debug, error, trace, warn};
 
 use crate::{
-    Duration, FourTuple, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, PathId,
-    RESET_TOKEN_SIZE, ResetToken, Side, Transmit, TransportConfig, TransportError,
+    Duration, FourTuple, FxHashMap, HashMap, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE,
+    PathId, RESET_TOKEN_SIZE, ResetToken, Side, Transmit, TransportConfig, TransportError,
     cid_generator::ConnectionIdGenerator,
     coding::{BufMutExt, Decodable, Encodable, UnexpectedEnd},
     config::{ClientConfig, EndpointConfig, ServerConfig},
     connection::{Connection, ConnectionError, SideArgs},
     crypto::{self, Keys, UnsupportedVersion},
-    frame,
+    frame, hash_map,
     packet::{
         FixedLengthConnectionIdParser, Header, InitialHeader, InitialPacket, PacketDecodeError,
         PacketNumber, PartialDecode, ProtectedInitialHeader,
@@ -126,6 +124,16 @@ impl Endpoint {
                     self.index.retire(cid);
                     if allow_more_cids {
                         return Some(self.send_new_identifiers(path_id, now, ch, 1));
+                    }
+                    // An open path that gets no replacement still has other connection
+                    // ids. So an empty set means an abandoned path, whose id is never
+                    // used again: its entry can go.
+                    let local_cids = &mut self.connections[ch].local_cids;
+                    if local_cids
+                        .get(&path_id)
+                        .is_some_and(|pcid| pcid.cids.is_empty())
+                    {
+                        local_cids.remove(&path_id);
                     }
                 }
             }
@@ -351,7 +359,7 @@ impl Endpoint {
         trace!(initial_dcid = %remote_id);
 
         let ch = ConnectionHandle(self.connections.vacant_key());
-        let local_cid = self.new_cid(ch, PathId::ZERO);
+        let local_cid = self.new_cid(RouteDatagramTo::Connection(ch, PathId::ZERO));
         let params = TransportParameters::new(
             &config.transport,
             &self.config,
@@ -396,7 +404,7 @@ impl Endpoint {
     ) -> ConnectionEvent {
         let mut ids = vec![];
         for _ in 0..num {
-            let id = self.new_cid(ch, path_id);
+            let id = self.new_cid(RouteDatagramTo::Connection(ch, path_id));
             let cid_meta = self.connections[ch].local_cids.entry(path_id).or_default();
             let sequence = cid_meta.issued;
             cid_meta.issued += 1;
@@ -416,8 +424,8 @@ impl Endpoint {
         ))
     }
 
-    /// Generate a connection ID for `ch`
-    fn new_cid(&mut self, ch: ConnectionHandle, path_id: PathId) -> ConnectionId {
+    /// Generate and reserve a local connection ID.
+    fn new_cid(&mut self, route_to: RouteDatagramTo) -> ConnectionId {
         loop {
             let cid = self.local_cid_generator.generate_cid();
             if cid.is_empty() {
@@ -426,7 +434,7 @@ impl Endpoint {
                 return cid;
             }
             if let hash_map::Entry::Vacant(e) = self.index.connection_ids.entry(cid) {
-                e.insert((ch, path_id));
+                e.insert(route_to);
                 break cid;
             }
         }
@@ -451,6 +459,16 @@ impl Endpoint {
 
         if datagram_len < MIN_INITIAL_SIZE as usize {
             debug!("ignoring short initial for connection {}", dst_cid);
+            return None;
+        }
+
+        // Saturation only happens under heavy load, where deriving initial keys per Initial just to
+        // reply with CONNECTION_REFUSED would starve packet processing for existing connections.
+        if self.cids_exhausted() || self.incoming_buffers.len() >= server_config.max_incoming {
+            debug!(
+                "ignoring initial for connection {} due to saturation",
+                dst_cid
+            );
             return None;
         }
 
@@ -495,6 +513,30 @@ impl Endpoint {
             panic!("non-initial packet in handle_first_packet()");
         };
 
+        // An Initial that cannot be decrypted is a stray datagram, not a connection attempt: the
+        // keys come from the destination CID, so a packet for a connection that is gone, as the one
+        // that a closing dialer sends, reads as noise. Drop it as the reserved bits check does.
+        // Left to `accept`, it would reach the application and fail with a protocol violation.
+        let packet_number = header.number.expand(0);
+        let mut payload = packet.payload;
+        if crypto
+            .packet
+            .remote
+            .decrypt(
+                PathId::ZERO,
+                packet_number,
+                &packet.header_data,
+                &mut payload,
+            )
+            .is_err()
+        {
+            debug!(
+                packet_number,
+                "dropping connection attempt that fails authentication"
+            );
+            return None;
+        }
+
         let server_config = self.server_config.as_ref().unwrap().clone();
 
         let token = match IncomingToken::from_header(&header, &server_config, network_path.remote) {
@@ -523,7 +565,7 @@ impl Endpoint {
             packet: InitialPacket {
                 header,
                 header_data: packet.header_data,
-                payload: packet.payload,
+                payload,
             },
             rest: event.remaining,
             crypto,
@@ -537,7 +579,7 @@ impl Endpoint {
     // box err to avoid clippy::result_large_err
     pub fn accept(
         &mut self,
-        mut incoming: Incoming,
+        incoming: Incoming,
         now: Instant,
         buf: &mut Vec<u8>,
         server_config: Option<Arc<ServerConfig>>,
@@ -588,28 +630,8 @@ impl Endpoint {
             }));
         }
 
-        if incoming
-            .crypto
-            .packet
-            .remote
-            .decrypt(
-                PathId::ZERO,
-                packet_number,
-                &incoming.packet.header_data,
-                &mut incoming.packet.payload,
-            )
-            .is_err()
-        {
-            debug!(packet_number, "failed to authenticate initial packet");
-            self.index.remove_initial(dst_cid);
-            return Err(Box::new(AcceptError {
-                cause: TransportError::PROTOCOL_VIOLATION("authentication failed").into(),
-                response: None,
-            }));
-        };
-
         let ch = ConnectionHandle(self.connections.vacant_key());
-        let local_cid = self.new_cid(ch, PathId::ZERO);
+        let local_cid = self.new_cid(RouteDatagramTo::Connection(ch, PathId::ZERO));
         let mut params = TransportParameters::new(
             &server_config.transport,
             &self.config,
@@ -623,7 +645,7 @@ impl Endpoint {
         params.retry_src_cid = incoming.token.retry_src_cid;
         let mut pref_addr_cid = None;
         if server_config.has_preferred_address() {
-            let cid = self.new_cid(ch, PathId::ZERO);
+            let cid = self.new_cid(RouteDatagramTo::Connection(ch, PathId::ZERO));
             pref_addr_cid = Some(cid);
             params.preferred_address = Some(PreferredAddress {
                 address_v4: server_config.preferred_address_v4,
@@ -700,11 +722,6 @@ impl Endpoint {
         &mut self,
         header: &ProtectedInitialHeader,
     ) -> Result<(), TransportError> {
-        let config = &self.server_config.as_ref().unwrap();
-        if self.cids_exhausted() || self.incoming_buffers.len() >= config.max_incoming {
-            return Err(TransportError::CONNECTION_REFUSED(""));
-        }
-
         // RFC9000 §7.2 dictates that initial (client-chosen) destination CIDs must be at least 8
         // bytes. If this is a Retry packet, then the length must instead match our usual CID
         // length. If we ever issue non-Retry address validation tokens via `NEW_TOKEN`, then we'll
@@ -730,6 +747,8 @@ impl Endpoint {
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
 
+        trace!(?incoming.network_path, "refusing incoming");
+
         self.initial_close(
             incoming.packet.header.version,
             incoming.network_path,
@@ -745,8 +764,14 @@ impl Endpoint {
     /// Errors if `incoming.may_retry()` is false.
     pub fn retry(&mut self, incoming: Incoming, buf: &mut Vec<u8>) -> Result<Transmit, RetryError> {
         if !incoming.may_retry() {
+            trace!(
+                ?incoming.network_path,
+                "not responding retry on incoming due to missing src CID"
+            );
             return Err(RetryError(Box::new(incoming)));
         }
+
+        trace!(?incoming.network_path, "responding retry on incoming");
 
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
@@ -799,6 +824,8 @@ impl Endpoint {
     pub fn ignore(&mut self, incoming: Incoming) {
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
+
+        trace!(?incoming.network_path, "ignoring incoming");
     }
 
     /// Clean up endpoint data structures associated with an `Incoming`.
@@ -848,7 +875,8 @@ impl Endpoint {
             remote_cid,
             network_path,
             tls,
-            self.local_cid_generator.as_ref(),
+            self.local_cid_generator.cid_len(),
+            self.local_cid_generator.cid_lifetime(),
             now,
             version,
             self.allow_mtud,
@@ -1019,7 +1047,7 @@ struct ConnectionIndex {
     /// Identifies connections based on locally created CIDs
     ///
     /// Uses a cheaper hash function since keys are locally created
-    connection_ids: FxHashMap<ConnectionId, (ConnectionHandle, PathId)>,
+    connection_ids: FxHashMap<ConnectionId, RouteDatagramTo>,
     /// Identifies incoming connections with zero-length CIDs
     ///
     /// Uses a standard `HashMap` to protect against hash collision attacks.
@@ -1032,7 +1060,8 @@ struct ConnectionIndex {
     /// necessarily know what address we're sending from, and hence receiving at.
     ///
     /// Uses a standard `HashMap` to protect against hash collision attacks.
-    // TODO(matheus23): It's possible this could be changed now that we track the full 4-tuple on the client side, too.
+    // TODO(matheus23): It's possible this could be changed now that we track the full 4-tuple on
+    // the client side, too.
     outgoing_connection_remotes: HashMap<SocketAddr, ConnectionHandle>,
     /// Reset tokens provided by the peer for the CID each connection is currently sending to
     ///
@@ -1092,8 +1121,10 @@ impl ConnectionIndex {
                 }
             },
             _ => {
-                self.connection_ids
-                    .insert(dst_cid, (connection, PathId::ZERO));
+                self.connection_ids.insert(
+                    dst_cid,
+                    RouteDatagramTo::Connection(connection, PathId::ZERO),
+                );
             }
         }
     }
@@ -1126,9 +1157,9 @@ impl ConnectionIndex {
     /// Find the existing connection that `datagram` should be routed to, if any
     fn get(&self, network_path: &FourTuple, datagram: &PartialDecode) -> Option<RouteDatagramTo> {
         if !datagram.dst_cid().is_empty()
-            && let Some(&(ch, path_id)) = self.connection_ids.get(&datagram.dst_cid())
+            && let Some(&route) = self.connection_ids.get(&datagram.dst_cid())
         {
-            return Some(RouteDatagramTo::Connection(ch, path_id));
+            return Some(route);
         }
         if (datagram.is_initial() || datagram.is_0rtt())
             && let Some(&ch) = self.connection_ids_initial.get(&datagram.dst_cid())
@@ -1178,7 +1209,8 @@ pub(crate) struct ConnectionMeta {
     ///
     /// Each path has its own active CID. We use the [`PathId`] as a unique index, allowing
     /// us to retire the reset token when a path is abandoned.
-    // TODO(matheus23): Should be migrated to make reset tokens per 4-tuple instead of per remote addr
+    // TODO(matheus23): Should be migrated to make reset tokens per 4-tuple instead of per remote
+    // addr
     reset_token: FxHashMap<PathId, (SocketAddr, ResetToken)>,
 }
 
@@ -1280,24 +1312,14 @@ impl Incoming {
         self.token.orig_dst_cid
     }
 
-    /// Decrypt the Initial packet payload
+    /// The decrypted Initial packet payload
     ///
-    /// This clones and decrypts the packet payload (~1200 bytes).
-    /// Can be used to extract information from the TLS ClientHello without completing the handshake.
+    /// The endpoint decrypted the payload when the packet arrived, and drops a packet that does not
+    /// decrypt, so this clones the payload (~1200 bytes) and always returns `Some`.
+    /// Can be used to extract information from the TLS ClientHello without completing the
+    /// handshake.
     pub fn decrypt(&self) -> Option<DecryptedInitial> {
-        let packet_number = self.packet.header.number.expand(0);
-        let mut payload = self.packet.payload.clone();
-        self.crypto
-            .packet
-            .remote
-            .decrypt(
-                PathId::ZERO,
-                packet_number,
-                &self.packet.header_data,
-                &mut payload,
-            )
-            .ok()?;
-        Some(DecryptedInitial(payload.freeze()))
+        Some(DecryptedInitial(self.packet.payload.clone().freeze()))
     }
 }
 
@@ -1567,7 +1589,7 @@ impl ResetTokenTable {
     }
 
     fn remove(&mut self, remote: SocketAddr, token: ResetToken) {
-        use std::collections::hash_map::Entry;
+        use crate::hash_map::Entry;
         match self.0.entry(remote) {
             Entry::Vacant(_) => {}
             Entry::Occupied(mut e) => {
@@ -1582,6 +1604,21 @@ impl ResetTokenTable {
     fn get(&self, remote: SocketAddr, token: &[u8]) -> Option<&ConnectionHandle> {
         let token = ResetToken::from(<[u8; RESET_TOKEN_SIZE]>::try_from(token).ok()?);
         self.0.get(&remote)?.get(&token)
+    }
+}
+
+#[cfg(test)]
+impl Endpoint {
+    /// The number of paths for which this endpoint holds local connection ids.
+    pub(crate) fn local_cid_paths(&self, ch: ConnectionHandle) -> usize {
+        self.connections[ch].local_cids.len()
+    }
+}
+
+#[cfg(test)]
+impl Endpoint {
+    pub(crate) fn has_reset_token(&self, ch: ConnectionHandle, path_id: PathId) -> bool {
+        self.connections[ch].reset_token.contains_key(&path_id)
     }
 }
 

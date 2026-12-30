@@ -1,10 +1,12 @@
 #[cfg(feature = "qlog")]
+use alloc::borrow::ToOwned;
+#[cfg(feature = "qlog")]
 use std::path::Path;
-use std::{
+use alloc::sync::Arc;
+use core::{
     fmt,
     net::SocketAddr,
     num::{NonZeroU8, NonZeroU32},
-    sync::Arc,
 };
 
 use crate::{
@@ -54,6 +56,8 @@ pub struct TransportConfig {
     pub(crate) datagram_send_buffer_size: usize,
     #[cfg(test)]
     pub(crate) deterministic_packet_numbers: bool,
+    #[cfg(test)]
+    pub(crate) initial_key_phase_size: Option<u64>,
 
     pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
 
@@ -153,18 +157,22 @@ impl TransportConfig {
         self
     }
 
-    /// Whether to implement fair queuing for send streams having the same priority.
+    /// Sets the default incremental flag for send streams.
     ///
-    /// When enabled, connections schedule data from outgoing streams having the same priority in a
-    /// round-robin fashion. When disabled, streams are scheduled in the order they are written to.
+    /// With the default incremental value of `true`, streams take turns in round-robin order.
+    /// Passing `false` is equivalent to setting `incremental = false` on every stream while leaving
+    /// all streams in the same priority group. The scheduler favors lower stream IDs in that case.
     ///
-    /// Note that this only affects streams with the same priority. Higher priority streams always
-    /// take precedence over lower priority streams.
+    /// [`SendStream::set_priority`] assigns a stream to a priority group. Streams have priority 0
+    /// by default. Higher-priority streams are scheduled first. [`SendStream::set_incremental`]
+    /// overrides the default for one stream. Within a group, non-incremental streams are scheduled
+    /// before incremental streams, and incremental streams take turns.
     ///
-    /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
-    /// many small streams.
-    pub fn send_fairness(&mut self, value: bool) -> &mut Self {
-        self.send_fairness = value;
+    /// [`SendStream::set_priority`]: crate::SendStream::set_priority
+    /// [`SendStream::set_incremental`]: crate::SendStream::set_incremental
+    #[deprecated(note = "use SendStream::set_incremental and SendStream::set_priority instead")]
+    pub fn send_fairness(&mut self, default_incremental: bool) -> &mut Self {
+        self.send_fairness = default_incremental;
         self
     }
 
@@ -266,7 +274,8 @@ impl TransportConfig {
         self
     }
 
-    /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
+    /// Number of consecutive PTOs after which network is considered to be experiencing persistent
+    /// congestion.
     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
         self.persistent_congestion_threshold = value;
         self
@@ -276,9 +285,9 @@ impl TransportConfig {
     ///
     /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
     ///
-    /// `None` to disable, which is the default. Only one side of any given connection needs keep-alive
-    /// enabled for the connection to be preserved. Must be set lower than the idle_timeout of both
-    /// peers to be effective.
+    /// `None` to disable, which is the default. Only one side of any given connection needs
+    /// keep-alive enabled for the connection to be preserved. Must be set lower than the
+    /// idle_timeout of both peers to be effective.
     pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
         self.keep_alive_interval = value;
         self
@@ -305,6 +314,8 @@ impl TransportConfig {
     /// The peer is forbidden to send single datagrams larger than this size. If the aggregate size
     /// of all datagrams that have been received from the peer but not consumed by the application
     /// exceeds this value, old datagrams are dropped until it is no longer exceeded.
+    ///
+    /// The amount of payload data buffered may be smaller than `value` due to overhead.
     pub fn datagram_receive_buffer_size(&mut self, value: Option<usize>) -> &mut Self {
         self.datagram_receive_buffer_size = value;
         self
@@ -316,6 +327,8 @@ impl TransportConfig {
     /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
     /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
     /// sent, older datagrams are dropped until sufficient space is available.
+    ///
+    /// The amount of payload data buffered may be smaller than `value` due to overhead.
     pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
         self.datagram_send_buffer_size = value;
         self
@@ -328,6 +341,23 @@ impl TransportConfig {
     #[cfg(test)]
     pub(crate) fn deterministic_packet_numbers(&mut self, enabled: bool) -> &mut Self {
         self.deterministic_packet_numbers = enabled;
+        self
+    }
+
+    /// Override the size of the first 1-RTT key phase
+    ///
+    /// A fresh connection picks a short key phase at random (10..1000 packets) so that peers
+    /// which mishandle key updates fail early. That makes the first autonomous key update land
+    /// wherever the seed likes, which is a liability in tests that merely happen to run long
+    /// enough: it arms a `KeyDiscard` timer ahead of the deadline they are waiting for. Set this
+    /// to a size the test will never reach to keep the connection on its initial keys; peer
+    /// initiated and forced updates are unaffected, and the AEAD confidentiality limit still
+    /// applies.
+    ///
+    /// Defaults to `None`, i.e. the random production behavior.
+    #[cfg(test)]
+    pub(crate) fn initial_key_phase_size(&mut self, packets: Option<u64>) -> &mut Self {
+        self.initial_key_phase_size = packets;
         self
     }
 
@@ -398,7 +428,7 @@ impl TransportConfig {
         self
     }
 
-    /// Sets a default per-path maximum idle timeout
+    /// Sets a default per-path maximum idle timeout.
     ///
     /// If the path is idle for this long the path will be abandoned. Bear in mind this will
     /// interact with the [`TransportConfig::max_idle_timeout`], if the last path is
@@ -406,6 +436,9 @@ impl TransportConfig {
     ///
     /// You can also change this using [`Connection::set_path_max_idle_timeout`] for
     /// existing paths.
+    ///
+    /// The idle timeout will only apply to paths of a multipath-negotiated connection. Before
+    /// multipath is negotiated, only the connection-wide max idle timeout is in effect.
     ///
     /// [`Connection::set_path_max_idle_timeout`]: crate::Connection::set_path_max_idle_timeout
     pub fn default_path_max_idle_timeout(&mut self, timeout: Option<Duration>) -> &mut Self {
@@ -561,7 +594,8 @@ impl Default for TransportConfig {
 
             packet_threshold: 3,
             time_threshold: 9.0 / 8.0,
-            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+            initial_rtt: Duration::from_millis(333), /* per spec, intentionally distinct from
+                                                      * EXPECTED_RTT */
             initial_mtu: INITIAL_MTU,
             min_mtu: INITIAL_MTU,
             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
@@ -577,6 +611,8 @@ impl Default for TransportConfig {
             datagram_send_buffer_size: 1024 * 1024,
             #[cfg(test)]
             deterministic_packet_numbers: false,
+            #[cfg(test)]
+            initial_key_phase_size: None,
 
             congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
 
@@ -626,6 +662,8 @@ impl fmt::Debug for TransportConfig {
             datagram_send_buffer_size,
             #[cfg(test)]
                 deterministic_packet_numbers: _,
+            #[cfg(test)]
+                initial_key_phase_size: _,
             congestion_controller_factory: _,
             enable_segmentation_offload,
             address_discovery_role,
@@ -914,7 +952,7 @@ impl From<VarInt> for IdleTimeout {
     }
 }
 
-impl std::convert::TryFrom<Duration> for IdleTimeout {
+impl TryFrom<Duration> for IdleTimeout {
     type Error = VarIntBoundsExceeded;
 
     fn try_from(timeout: Duration) -> Result<Self, Self::Error> {

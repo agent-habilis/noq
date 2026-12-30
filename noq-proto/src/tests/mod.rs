@@ -1,8 +1,11 @@
-use std::{
+use alloc::{boxed::Box, format, sync::Arc, vec, vec::Vec};
+use core::{
+    any::Any,
     convert::TryInto,
     mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 use assert_matches::assert_matches;
@@ -23,17 +26,20 @@ use tracing::info;
 
 use crate::{
     AckFrequencyConfig, ApplicationClose, ClientConfig, Connection, ConnectionClose,
-    ConnectionError, ConnectionEvent, ConnectionHandle, DEFAULT_SUPPORTED_VERSIONS, Datagram,
-    DatagramEvent, Dir, Duration, Endpoint, EndpointConfig, Event, FinishError, FourTuple,
-    HashedConnectionIdGenerator, Instant, MIN_INITIAL_SIZE, PathEvent, PathId, PathStatus,
-    ReadError, ReadableError, RecvStream, SendDatagramError, ServerConfig,
+    ConnectionError, ConnectionEvent, ConnectionHandle, ConnectionId, DEFAULT_SUPPORTED_VERSIONS,
+    Datagram, DatagramEvent, Dir, Duration, EcnCodepoint, Endpoint, EndpointConfig, Event,
+    FinishError, FourTuple, HashedConnectionIdGenerator, INITIAL_MTU, Instant, MIN_INITIAL_SIZE,
+    PathEvent, PathId, PathStatus, ReadError, ReadableError, RecvStream, SendDatagramError,
+    ServerConfig,
     Side::*,
-    StreamEvent, Transmit, TransportConfig, TransportErrorCode, VarInt, WriteError,
+    StreamEvent, Transmit, TransportConfig, TransportError, TransportErrorCode, VarInt, WriteError,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     coding::{Decodable, Encodable},
+    congestion::{Controller, ControllerFactory, ControllerMetrics},
     crypto::rustls::{QuicServerConfig, configured_provider},
     frame::{self, Frame, FrameStruct},
-    packet::{FixedLengthConnectionIdParser, PartialDecode},
+    packet::{FixedLengthConnectionIdParser, Header, InitialHeader, PacketNumber, PartialDecode},
+    connection::EncryptionLevel,
     shared::{ConnectionEventInner, DatagramConnectionEvent},
     tests::util::{BwLimitConfig, BwLimitedRouting},
     transport_parameters::TransportParameters,
@@ -49,19 +55,21 @@ use util::{
 
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod encode_decode;
+mod gone_path_cids;
 mod multipath;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod proptests;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod random_interaction;
 mod token;
+mod unseen_path;
 
 #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 use wasm_bindgen_test::wasm_bindgen_test as test;
 
 // Enable this if you want to run these tests in the browser.
-// Unfortunately it's either-or: Enable this and you can run in the browser, disable to run in nodejs.
-// #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+// Unfortunately it's either-or: Enable this and you can run in the browser, disable to run in
+// nodejs. #[cfg(all(target_family = "wasm", target_os = "unknown"))]
 // wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
 #[test]
@@ -166,6 +174,77 @@ fn lifecycle() {
     assert_eq!(pair.client.known_cids(), 0);
     assert_eq!(pair.server.known_connections(), 0);
     assert_eq!(pair.server.known_cids(), 0);
+}
+
+#[test]
+fn stats_include_congestion_controller_bandwidth_estimate() {
+    const WINDOW: u64 = 12_000;
+    const BANDWIDTH_ESTIMATE: u64 = 4_000_000;
+
+    #[derive(Debug, Clone)]
+    struct TestController;
+
+    impl Controller for TestController {
+        fn on_congestion_event(
+            &mut self,
+            _now: Instant,
+            _sent: Instant,
+            _is_persistent_congestion: bool,
+            _is_ecn: bool,
+            _lost_bytes: u64,
+            _largest_lost_pn: u64,
+        ) {
+        }
+
+        fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+        fn window(&self) -> u64 {
+            WINDOW
+        }
+
+        fn metrics(&self) -> ControllerMetrics {
+            ControllerMetrics {
+                congestion_window: WINDOW,
+                bandwidth_estimate: Some(BANDWIDTH_ESTIMATE),
+                ..Default::default()
+            }
+        }
+
+        fn clone_box(&self) -> Box<dyn Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            WINDOW
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn Any> {
+            self
+        }
+    }
+
+    struct TestControllerFactory;
+
+    impl ControllerFactory for TestControllerFactory {
+        fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+            Box::new(TestController)
+        }
+    }
+
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(TestControllerFactory));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+    let stats = pair
+        .client_conn_mut(client_ch)
+        .path_stats(PathId::ZERO)
+        .unwrap();
+
+    assert_eq!(stats.cwnd, WINDOW);
+    assert_eq!(stats.bandwidth_estimate, Some(BANDWIDTH_ESTIMATE));
 }
 
 #[test]
@@ -307,6 +386,77 @@ fn stateless_reset_limit() {
         &mut buf,
     );
     assert!(matches!(event, Some(DatagramEvent::Response(_))));
+}
+
+/// Regression test to ensure a connection that is already `Drained` doesn't emit a
+/// duplicate `Draining` endpoint event when a second stateless-reset datagram is processed.
+#[test]
+fn duplicate_stateless_reset_emits_single_draining() {
+    let _guard = subscribe();
+    let mut key_material = vec![0; 64];
+    let mut rng = rand::rng();
+    rng.fill_bytes(&mut key_material);
+    let reset_key = hmac::Key::new(hmac::HMAC_SHA256, &key_material);
+    rng.fill_bytes(&mut key_material);
+
+    let mut endpoint_config = EndpointConfig::new(Arc::new(reset_key));
+    endpoint_config.cid_generator(Arc::new(move || {
+        Box::new(HashedConnectionIdGenerator::from_key(0))
+    }));
+    let endpoint_config = Arc::new(endpoint_config);
+
+    let mut pair = Pair::new(endpoint_config.clone(), server_config());
+    let (client_ch, _) = pair.connect();
+    pair.drive(); // Flush any post-handshake frames
+
+    // Recreate the server endpoint so it loses all connection state but keeps the same
+    // reset key, causing it to respond to the client's packets with stateless resets.
+    pair.server.endpoint = Endpoint::new(endpoint_config, Some(Arc::new(server_config())), true);
+    // Force the server to generate the smallest possible stateless reset
+    pair.client.connections.get_mut(&client_ch).unwrap().ping();
+    pair.drive_client();
+    pair.drive_server();
+
+    // Capture the stateless reset datagram delivered to the client before it is processed.
+    let (_, captured_stateless_reset) = pair
+        .client
+        .inbound
+        .pop_first()
+        .expect("server should have sent a stateless reset");
+    pair.client.inbound.clear();
+
+    let now = pair.time;
+
+    // Duplicate the captured stateless reset token:
+    pair.client
+        .inbound
+        .push(now, captured_stateless_reset.clone());
+    pair.client.inbound.push(now, captured_stateless_reset);
+
+    // Only call drive_incoming instead of drive_client so we can manually count
+    // endpoint events below.
+    pair.client.drive_incoming(now);
+
+    // Apply the connection events produced by the endpoint and collect all endpoint events
+    // emitted by the connection.
+    let conn = pair.client.connections.get_mut(&client_ch).unwrap();
+    for (_, mut events) in pair.client.conn_events.drain() {
+        for event in events.drain(..) {
+            conn.handle_event(event);
+        }
+    }
+
+    // A drained connection receiving a second stateless reset must not emit a duplicate
+    // `Draining` event.
+    let mut draining = 0;
+    let mut drained = 0;
+    while let Some(event) = conn.poll_endpoint_events() {
+        draining += event.is_draining() as usize;
+        drained += event.is_drained() as usize;
+    }
+
+    assert_eq!(draining, 1, "expected exactly one Draining event");
+    assert_eq!(drained, 1, "expected exactly one Drained event");
 }
 
 #[test]
@@ -541,6 +691,35 @@ fn congestion() {
     pair.drive();
     assert!(pair.client_conn_mut(client_ch).congestion_window() >= TARGET);
     pair.client_send(client_ch, s).write(&[42; 1024]).unwrap();
+}
+
+#[test]
+fn full_initial_window() {
+    let _guard = subscribe();
+
+    // Without MTU discovery `current_mtu` stays at `INITIAL_MTU`, which the default initial
+    // window of 12000 bytes is an exact multiple of, so that the window can be filled
+    // precisely.
+    let mut pair = ConnPair::builder().connect();
+    assert_eq!(pair.conn(Client).bytes_in_flight(), 0);
+    let window = pair.conn(Client).congestion_window();
+    let mtu = u64::from(INITIAL_MTU);
+    assert_eq!(window % mtu, 0, "window must be exactly fillable");
+
+    let s = pair.streams(Client).open(Dir::Uni).unwrap();
+    let data = vec![42; 2 * window as usize];
+    assert_eq!(
+        pair.send_stream(Client, s).write(&data),
+        Ok(data.len()),
+        "the test must be limited by congestion control, not by flow control"
+    );
+
+    let span = tracing::info_span!("client");
+    let _guard = span.enter();
+    let now = pair.time;
+    pair.client.drive(now);
+    assert_eq!(pair.conn(Client).bytes_in_flight(), window);
+    assert_eq!(pair.client.outbound.len() as u64, window / mtu);
 }
 
 #[test]
@@ -829,6 +1008,36 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
 }
 
 #[test]
+fn zero_rtt_retry_after_reset() {
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = ConnPair::builder().build_pair();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let (client_ch, _) = pair.connect_with(client_cfg.clone());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+
+    pair.routes.as_basic_mut().client_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1);
+    let client_ch = pair.begin_connect(client_cfg);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    const ERROR: VarInt = VarInt(42);
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s).write(&[0; 5000]).unwrap();
+    pair.client_send(client_ch, s).finish().unwrap();
+    pair.client_send(client_ch, s).reset(ERROR).unwrap();
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    let mut pair = ConnPair::new(pair, client_ch, server_ch);
+
+    assert!(pair.conn(Client).accepted_0rtt());
+    let mut recv = pair.recv_stream(Server, s);
+    let mut chunks = recv.read(false).unwrap();
+    assert_matches!(chunks.next(usize::MAX), Err(ReadError::Reset(ERROR)));
+    let _ = chunks.finalize();
+}
+
+#[test]
 fn zero_rtt_incoming_buffer_size() {
     test_zero_rtt_incoming_limit(|config| {
         config.incoming_buffer_size(4000);
@@ -966,6 +1175,126 @@ fn alpn_mismatch() {
         pair.client_conn_mut(client_ch).poll(),
         Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
     );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+
+    pair.drive();
+    assert!(pair.client_conn_mut(client_ch).stats().udp_tx.datagrams >= 2);
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
+    );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello_sends_unpadded_close() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.client.capture_inbound_packets = true;
+
+    pair.drive();
+    let close = pair
+        .client
+        .captured_packets
+        .iter()
+        .map(|packet| {
+            frame::Iter::new(Bytes::copy_from_slice(packet))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        })
+        .find(|frames| frames.iter().any(|f| matches!(f, Frame::Close(_))))
+        .unwrap();
+    assert!(!close.iter().any(|f| matches!(f, Frame::Padding)));
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
+    );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello_and_lost_close() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+
+    while !pair
+        .server
+        .connections
+        .values()
+        .any(|conn| conn.is_closed())
+    {
+        assert!(pair.step());
+    }
+    pair.client.inbound.clear();
+
+    while pair.step() {
+        for conn in pair.server.connections.values_mut() {
+            let stats = conn.stats();
+            assert!(stats.udp_tx.bytes <= 3 * stats.udp_rx.bytes);
+        }
+    }
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost { reason: ConnectionError::ConnectionClosed(err) }) if err.error_code == TransportErrorCode::crypto(0x78)
+    );
+}
+
+#[test]
+fn alpn_mismatch_with_two_packet_hello_sends_no_close_to_new_address() {
+    let _guard = subscribe();
+
+    // Create enough ALPNs so that ClientHello needs two datagrams.
+    let protocols = (0..24u8).map(|i| vec![b'a' + i; 64]).collect();
+    let (mut pair, client_cfg) = ConnPair::builder()
+        .with_server_crypto(server_crypto_with_alpn(vec!["foo".into()]))
+        .with_client_crypto(client_crypto_with_alpn(protocols))
+        .build_pair();
+    let client_ch = pair.begin_connect(client_cfg);
+
+    while !pair
+        .server
+        .connections
+        .values()
+        .any(|conn| conn.is_closed())
+    {
+        assert!(pair.step());
+    }
+    pair.client.inbound.clear();
+    let server_ch = *pair.server.connections.keys().next().unwrap();
+    let sent_before = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+    pair.routes.as_basic_mut().passive_migration(Client);
+
+    while !pair.server_conn_mut(server_ch).is_drained() {
+        assert!(pair.step());
+        let sent = pair.server_conn_mut(server_ch).stats().udp_tx.datagrams;
+        assert_eq!(sent, sent_before);
+    }
+    assert_matches!(pair.client_conn_mut(client_ch).poll(), None);
 }
 
 #[test]
@@ -1119,6 +1448,25 @@ fn streams_blocked_not_sent_under_limit() {
     );
 }
 
+/// A built pair holds a connection's initial keys unless the test says otherwise
+///
+/// Production starts a connection with a short key phase (10..1000 packets) so that peers which
+/// mishandle key updates fail early. That puts the first autonomous update at an unpredictable
+/// point, so `ConnPairBuilder` pins it out of reach; see `ConnPairBuilder::with_key_update`.
+#[test]
+fn connpair_initial_key_phase_is_pinned() {
+    let pair = ConnPair::builder().connect();
+    assert_eq!(pair.conn(Client).key_phase_size(), u64::MAX);
+    assert_eq!(pair.conn(Server).key_phase_size(), u64::MAX);
+
+    let pair = ConnPair::builder().with_key_update().connect();
+    let size = pair.conn(Client).key_phase_size();
+    assert!(
+        (10..1000).contains(&size),
+        "opted into key updates, expected a short initial phase, got {size}"
+    );
+}
+
 #[test]
 fn key_update_simple() {
     let _guard = subscribe();
@@ -1269,9 +1617,31 @@ fn initial_retransmit() {
     );
 }
 
-#[test]
-fn stale_coalesced_datagram_after_path_discard_is_ignored() {
-    let _guard = subscribe();
+struct CoalescedDatagram {
+    first_decode: PartialDecode,
+    remaining: Option<BytesMut>,
+    ecn: Option<EcnCodepoint>,
+    remote: SocketAddr,
+    dst_ip: Option<IpAddr>,
+}
+
+impl CoalescedDatagram {
+    fn into_connection_event(self, now: Instant, path_id: PathId) -> ConnectionEvent {
+        ConnectionEvent(ConnectionEventInner::Datagram(DatagramConnectionEvent {
+            now,
+            network_path: FourTuple {
+                remote: self.remote,
+                local_ip: self.dst_ip,
+            },
+            path_id,
+            ecn: self.ecn,
+            first_decode: self.first_decode,
+            remaining: self.remaining,
+        }))
+    }
+}
+
+fn connect_capturing_coalesced_datagram() -> (ConnPair, CoalescedDatagram) {
     let (mut pair, client_cfg) = ConnPair::builder().enable_multipath().build_pair();
 
     let client_ch = pair.begin_connect(client_cfg);
@@ -1280,7 +1650,7 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
 
     let cid_parser =
         FixedLengthConnectionIdParser::new(RandomConnectionIdGenerator::default().cid_len());
-    let (first_decode, remaining, ecn, remote, dst_ip) = pair
+    let datagram = pair
         .client
         .inbound
         .iter()
@@ -1294,13 +1664,13 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
                 return None;
             };
 
-            remaining.is_some().then_some((
+            remaining.is_some().then_some(CoalescedDatagram {
                 first_decode,
                 remaining,
-                inbound.ecn,
-                inbound.remote,
-                inbound.dst_ip,
-            ))
+                ecn: inbound.ecn,
+                remote: inbound.remote,
+                dst_ip: inbound.dst_ip,
+            })
         })
         .expect("server should have queued a coalesced handshake datagram for client");
 
@@ -1308,7 +1678,30 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
     let server_ch = pair.server.assert_accept();
     pair.finish_connect(client_ch, server_ch);
 
-    let mut pair = ConnPair::new(pair, client_ch, server_ch);
+    (ConnPair::new(pair, client_ch, server_ch), datagram)
+}
+
+#[test]
+fn coalesced_datagram_for_never_opened_path_is_ignored() {
+    let _guard = subscribe();
+    let (mut pair, datagram) = connect_capturing_coalesced_datagram();
+
+    let never_opened = PathId::from(7u32);
+    assert!(
+        !pair.paths(Client).contains(&never_opened),
+        "path 7 must not exist"
+    );
+
+    let now = pair.time;
+    pair.conn_mut(Client)
+        .handle_event(datagram.into_connection_event(now, never_opened));
+}
+
+#[test]
+fn stale_coalesced_datagram_after_path_discard_is_ignored() {
+    let _guard = subscribe();
+    let (mut pair, datagram) = connect_capturing_coalesced_datagram();
+
     let path_id = pair
         .open_path(
             Client,
@@ -1329,19 +1722,7 @@ fn stale_coalesced_datagram_after_path_discard_is_ignored() {
 
     let now = pair.time;
     pair.conn_mut(Client)
-        .handle_event(ConnectionEvent(ConnectionEventInner::Datagram(
-            DatagramConnectionEvent {
-                now,
-                network_path: FourTuple {
-                    remote,
-                    local_ip: dst_ip,
-                },
-                path_id: PathId::ZERO,
-                ecn,
-                first_decode,
-                remaining,
-            },
-        )));
+        .handle_event(datagram.into_connection_event(now, PathId::ZERO));
 }
 
 #[test]
@@ -1470,6 +1851,72 @@ fn idle_timeout() {
 }
 
 #[test]
+fn late_ack_does_not_extend_idle_timeout() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_closed() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        pair.time - start <= Duration::from_secs(60),
+        "closed after {:?}",
+        pair.time - start
+    );
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+#[test]
+fn late_ack_does_not_extend_close_timer() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (_, server_ch) = pair.connect();
+    pair.routes.set_latency(Duration::from_secs(10));
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    let rtt = pair.server_conn_mut(server_ch).rtt(PathId::ZERO).unwrap();
+    assert!(rtt > Duration::from_secs(2), "the smoothed RTT is {rtt:?}");
+    let start = pair.time;
+    pair.server_conn_mut(server_ch)
+        .close(start, VarInt(0), Bytes::new());
+
+    loop {
+        pair.drive_client();
+        pair.server.inbound.clear();
+        pair.drive_server();
+        if pair.server_conn_mut(server_ch).is_drained() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        pair.time - start <= Duration::from_secs(60),
+        "drained after {:?}",
+        pair.time - start
+    );
+}
+
+#[test]
 fn connection_close_sends_acks() {
     let _guard = subscribe();
     let mut pair = Pair::default();
@@ -1522,6 +1969,52 @@ fn close_from_migrated_address() {
 
     let path = pair.conn(Server).network_path(PathId::ZERO).unwrap();
     assert_eq!(path.remote(), client_addr);
+}
+
+/// A connection closed while its congestion window is saturated must still deliver
+/// CONNECTION_CLOSE to the peer promptly, rather than leaving the peer to discover the close via
+/// its idle timeout (see <https://github.com/quinn-rs/quinn/issues/2785>).
+#[test]
+fn connection_close_while_congestion_blocked() {
+    let _guard = subscribe();
+    let mut pair = ConnPair::default();
+
+    // Saturate the congestion window with unacknowledged stream data by transmitting from the
+    // client without driving the server, so no ACKs come back and in-flight bytes stay pinned at
+    // the window
+    let s = pair.streams(Client).open(Dir::Uni).unwrap();
+    pair.send_stream(Client, s)
+        .write(&[42; 1024 * 1024])
+        .unwrap();
+    pair.drive_client();
+
+    // Close while the window is full and stream data is still pending
+    const REASON: &[u8] = b"whee";
+    let close_time = pair.time;
+    pair.close(Client, 42, REASON);
+
+    // Step the simulation by hand so we can catch the exact moment the server hears about the
+    // close: check for the event after each packet exchange, before the clock jumps ahead
+    let mut result = None;
+    loop {
+        pair.drive_client();
+        pair.drive_server();
+        while let Some(event) = pair.poll(Server) {
+            if let Event::ConnectionLost { reason } = event {
+                result = Some((reason, pair.time));
+            }
+        }
+        if result.is_some() || !pair.step() {
+            break;
+        }
+    }
+    let (reason, delivered_at) = result.expect("server never learned of the close");
+    assert_matches!(reason, ConnectionError::ApplicationClosed(
+        ApplicationClose { error_code: VarInt(42), ref reason }
+    ) if reason == REASON);
+    // Close packets aren't congestion controlled and the test link has no latency, so the close
+    // should arrive the moment it was issued — any delay means a timer had to rescue it
+    assert_eq!(delivered_at, close_time);
 }
 
 #[test]
@@ -1582,72 +2075,6 @@ fn migration() {
         client_stats_after_migrate.frame_tx.immediate_ack
             - client_stats_after_connect.frame_tx.immediate_ack,
         1
-    );
-}
-
-#[test]
-fn path_challenge_retransmit() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, server_ch) = pair.connect();
-    pair.drive();
-
-    pair.client_conn_mut(client_ch).ping();
-    pair.drive();
-
-    println!("-------- server wants path validation --------");
-    pair.server_conn_mut(server_ch).trigger_path_validation();
-    pair.drive_server(); // Send the path challenge
-    println!("-------- client loses messages --------");
-    // Have the client lose the challenge
-    pair.client.inbound.clear();
-
-    pair.drive();
-
-    let client_tx = pair.client_conn_mut(client_ch).stats().frame_tx;
-    let server_tx = pair.server_conn_mut(server_ch).stats().frame_tx;
-
-    assert_eq!(
-        server_tx.path_challenge, 2,
-        "expected server to send two path challenges"
-    );
-    assert_eq!(
-        client_tx.path_response, 1,
-        "expected client to send one path response"
-    );
-}
-
-#[test]
-fn path_response_retransmit() {
-    let _guard = subscribe();
-    let mut pair = Pair::default();
-    let (client_ch, server_ch) = pair.connect();
-    pair.drive();
-
-    pair.client_conn_mut(client_ch).ping();
-    pair.drive();
-
-    println!("-------- server wants path validation --------");
-    pair.server_conn_mut(server_ch).trigger_path_validation();
-    pair.drive_server(); // Send the path challenge
-    pair.drive_client(); // Send the path response
-    println!("-------- server loses messages --------");
-    // Have the server lose the path response
-    pair.server.inbound.clear();
-
-    // The server should decide to re-send the path challenge
-    pair.drive();
-
-    let client_tx = pair.client_conn_mut(client_ch).stats().frame_tx;
-    let server_tx = pair.server_conn_mut(server_ch).stats().frame_tx;
-
-    assert_eq!(
-        server_tx.path_challenge, 2,
-        "expected server to send two path challenges"
-    );
-    assert_eq!(
-        client_tx.path_response, 2,
-        "expected client to send two path responses"
     );
 }
 
@@ -2302,11 +2729,188 @@ fn datagram_send_recv() {
 }
 
 #[test]
+fn datagram_batch_send_recv_many() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    assert_matches!(pair.client_datagrams(client_ch).max_size(), Some(x) if x > 0);
+
+    // Send a batch of 5 datagrams in one call.
+    const N: usize = 5;
+    let batch: Vec<Bytes> = (0..N).map(|i| Bytes::from(format!("pkt-{i}"))).collect();
+    let queued = pair
+        .client_datagrams(client_ch)
+        .send_many(&batch, true)
+        .unwrap();
+    assert_eq!(queued, N);
+
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+
+    // Drain with an `out` smaller than the number buffered: only `out.len()` are
+    // taken, the rest stay queued for the next call.
+    let mut out = vec![Bytes::new(); 3];
+    let got = pair.server_datagrams(server_ch).recv_many(&mut out);
+    assert_eq!(got, 3);
+    for (i, d) in out.iter().enumerate() {
+        assert_eq!(d.as_ref(), format!("pkt-{i}").as_bytes());
+    }
+    // The second call yields the remaining 2 in order; the extra slot is untouched.
+    let mut out = vec![Bytes::new(); 3];
+    let got = pair.server_datagrams(server_ch).recv_many(&mut out);
+    assert_eq!(got, 2);
+    assert_eq!(out[0].as_ref(), b"pkt-3");
+    assert_eq!(out[1].as_ref(), b"pkt-4");
+    assert!(out[2].is_empty());
+    // Buffer is now empty.
+    let mut more = vec![Bytes::new(); 1];
+    assert_eq!(pair.server_datagrams(server_ch).recv_many(&mut more), 0);
+    assert!(more[0].is_empty());
+}
+
+/// `send_many` rejects the whole batch if any datagram is too large, queueing
+/// nothing, so a size error is never a partial send.
+#[test]
+fn datagram_batch_send_rejects_oversized() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    let max = pair.client_datagrams(client_ch).max_size().unwrap();
+
+    let oversized = Bytes::from(vec![0u8; max + 1]);
+    let ok1 = Bytes::from_static(b"ok1");
+    let ok2 = Bytes::from_static(b"ok2");
+    let batch = [ok1, oversized, ok2];
+
+    assert_matches!(
+        pair.client_datagrams(client_ch).send_many(&batch, true),
+        Err(SendDatagramError::TooLarge)
+    );
+
+    // Nothing was queued: the server sees no datagrams.
+    pair.drive();
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let mut out = vec![Bytes::new(); 3];
+    assert_eq!(pair.server_datagrams(server_ch).recv_many(&mut out), 0);
+}
+
+/// `send_many` with `drop = false` queues datagrams until the send buffer is
+/// full, then stops and returns the number queued, leaving the rest for the
+/// caller to retry.
+#[test]
+fn datagram_batch_send_no_drop_stops_when_full() {
+    let _guard = subscribe();
+
+    const WINDOW: usize = 100;
+    let client_cfg = ClientConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_send_buffer_size: WINDOW,
+            ..TransportConfig::default()
+        }),
+        ..client_config()
+    };
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+
+    // Each datagram is just over half the budget, so only the first fits before
+    // the buffer is full.
+    let a = Bytes::from(vec![0xA0; WINDOW / 2 + 1]);
+    let b = Bytes::from(vec![0xB0; WINDOW / 2 + 1]);
+    let queued = pair
+        .client_datagrams(client_ch)
+        .send_many(&[a.clone(), b.clone()], false)
+        .unwrap();
+    assert_eq!(queued, 1);
+
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), a);
+    assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+}
+
+/// `send_many` with `drop = true` applies drop-oldest backpressure like repeated
+/// `send(data, true)` calls, so the newest datagrams survive.
+#[test]
+fn datagram_batch_send_drop_oldest() {
+    let _guard = subscribe();
+
+    const WINDOW: usize = 100;
+    let client_cfg = ClientConfig {
+        transport: Arc::new(TransportConfig {
+            datagram_send_buffer_size: WINDOW,
+            ..TransportConfig::default()
+        }),
+        ..client_config()
+    };
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+    let max = pair.client_datagrams(client_ch).max_size().unwrap();
+    assert!(max > WINDOW, "MTU must exceed the test budget");
+
+    // Three datagrams, each just over half `WINDOW`, so no two fit at once. Room is
+    // made for each datagram before it is pushed, so A is displaced by B and B by C,
+    // leaving only the newest queued, exactly as send(data, true) thrice.
+    let a = Bytes::from(vec![0xA0; WINDOW / 2 + 1]);
+    let b = Bytes::from(vec![0xB0; WINDOW / 2 + 1]);
+    let c = Bytes::from(vec![0xC0; WINDOW / 2 + 1]);
+    let queued = pair
+        .client_datagrams(client_ch)
+        .send_many(&[a.clone(), b.clone(), c.clone()], true)
+        .unwrap();
+    assert_eq!(queued, 3);
+    pair.drive();
+    assert_matches!(
+        pair.server_conn_mut(server_ch).poll(),
+        Some(Event::DatagramReceived)
+    );
+    let mut out = vec![Bytes::new(); 3];
+    let got = pair.server_datagrams(server_ch).recv_many(&mut out);
+    assert_eq!(got, 1);
+    assert_eq!(out[0], c);
+
+    // Batched and single sends reject datagrams larger than the send buffer.
+    let big = Bytes::from(vec![0xD0; WINDOW + 10]);
+    assert!(big.len() < max);
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send_many(core::slice::from_ref(&big), true),
+        Err(SendDatagramError::TooLarge)
+    );
+}
+
+#[test]
+fn datagram_batch_send_empty_is_ok() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
+
+    // An empty batch is a no-op, not an error.
+    let queued = pair
+        .client_datagrams(client_ch)
+        .send_many(&[], true)
+        .unwrap();
+    assert_eq!(queued, 0);
+}
+
+#[test]
 fn datagram_recv_buffer_overflow() {
     let _guard = subscribe();
-    const WINDOW: usize = 100;
+    const PAYLOAD_WINDOW: usize = 100;
+    const METADATA_WINDOW: usize = 2 * size_of::<Datagram>();
+    const WINDOW: usize = PAYLOAD_WINDOW + METADATA_WINDOW;
     let server = ServerConfig {
         transport: Arc::new(TransportConfig {
+            // Account for exactly two datagrams of metadata space
             datagram_receive_buffer_size: Some(WINDOW),
             ..TransportConfig::default()
         }),
@@ -2320,9 +2924,9 @@ fn datagram_recv_buffer_overflow() {
         Some(WINDOW - Datagram::SIZE_BOUND)
     );
 
-    const DATA1: &[u8] = &[0xAB; (WINDOW / 3) + 1];
-    const DATA2: &[u8] = &[0xBC; (WINDOW / 3) + 1];
-    const DATA3: &[u8] = &[0xCD; (WINDOW / 3) + 1];
+    const DATA1: &[u8] = &[0xAB; (PAYLOAD_WINDOW / 3) + 1];
+    const DATA2: &[u8] = &[0xBC; (PAYLOAD_WINDOW / 3) + 1];
+    const DATA3: &[u8] = &[0xCD; (PAYLOAD_WINDOW / 3) + 1];
     pair.client_datagrams(client_ch)
         .send(DATA1.into(), true)
         .unwrap();
@@ -2347,6 +2951,28 @@ fn datagram_recv_buffer_overflow() {
     pair.drive();
     assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), DATA1);
     assert_matches!(pair.server_datagrams(server_ch).recv(), None);
+}
+
+#[test]
+fn datagram_larger_than_send_buffer_is_too_large() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let mut client_config = client_config();
+    let mut transport_config = TransportConfig::default();
+    transport_config.datagram_send_buffer_size(1);
+    client_config.transport_config(transport_config.into());
+    let (client_ch, _) = pair.connect_with(client_config);
+
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send(Bytes::from_static(&[0; 2]), true),
+        Err(SendDatagramError::TooLarge)
+    );
+    assert_matches!(
+        pair.client_datagrams(client_ch)
+            .send(Bytes::from_static(&[0; 2]), false),
+        Err(SendDatagramError::TooLarge)
+    );
 }
 
 #[test]
@@ -3391,7 +4017,8 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
         pair.drive_client();
     }
 
-    // Restore the default MTU and send another ping, which will arrive earlier than the dropped ones
+    // Restore the default MTU and send another ping, which will arrive earlier than the dropped
+    // ones
     pair.mtu = DEFAULT_MTU;
     pair.client_conn_mut(client_ch).ping();
     pair.drive_client();
@@ -3506,6 +4133,138 @@ fn pure_sender_voluntarily_acks() {
     assert!(receiver_acks_final > receiver_acks_initial);
 }
 
+/// Initials rejected under saturation (here via `max_incoming(0)`) are dropped without
+/// sending a response: the client times out rather than receiving a CONNECTION_REFUSED.
+#[test]
+fn silently_drop_rejected_initials() {
+    let _guard = subscribe();
+    let mut server_config = server_config();
+    server_config.max_incoming(0);
+    let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
+
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive();
+    pair.server.assert_no_accept();
+    // `drive()` stops once the client's only remaining timer is its idle timeout; advance
+    // past it so the unanswered attempt gives up.
+    pair.time += Duration::from_secs(60);
+    pair.drive();
+    assert_matches!(
+        pair.client_conn_mut(client_ch).poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TimedOut,
+        })
+    );
+}
+
+/// An Initial whose packet fails its authentication check is a stray datagram, as the one that a
+/// dialer sends while it closes in the middle of a handshake. The endpoint drops it, as it drops an
+/// Initial with invalid reserved bits: the application never sees an `Incoming` that cannot be
+/// decrypted, and no connection attempt fails with a protocol violation.
+#[test]
+fn drop_initial_that_fails_authentication() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let seen = Arc::new(AtomicUsize::new(0));
+    pair.server.handle_incoming = Box::new({
+        let seen = seen.clone();
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            IncomingConnectionBehavior::Accept
+        }
+    });
+
+    let _client_ch = pair.begin_connect(client_config());
+    pair.client.drive(pair.time);
+    // The last byte of the datagram is the end of the AEAD tag. Header protection samples the
+    // middle of the payload, so the header still unprotects and the reserved bits still read valid.
+    for (_, datagram) in pair.client.outbound.iter_mut() {
+        let mut corrupted = datagram.to_vec();
+        *corrupted.last_mut().unwrap() ^= 0xff;
+        *datagram = Bytes::from(corrupted);
+    }
+    pair.drive_client();
+    pair.drive_server();
+
+    assert_eq!(
+        seen.load(Ordering::SeqCst),
+        0,
+        "the application was handed an Initial that fails its authentication check"
+    );
+    pair.server.assert_no_accept();
+}
+
+/// The acceptor closes during the handshake and forgets the connection. A datagram that the dialer
+/// sent before it heard of this arrives after that. It is no connection attempt. About 1 in 4 such
+/// datagrams has valid reserved bits under the wrong keys, so 1 round proves nothing.
+#[test]
+fn late_initial_of_a_gone_connection_is_not_an_incoming() {
+    let _guard = subscribe();
+    let mut incoming = 0;
+    for _ in 0..64 {
+        let mut pair = Pair::default();
+        let seen = Arc::new(AtomicUsize::new(0));
+        pair.server.handle_incoming = Box::new({
+            let seen = seen.clone();
+            move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                IncomingConnectionBehavior::Accept
+            }
+        });
+
+        pair.begin_connect(client_config());
+        pair.drive_client();
+        pair.drive_server();
+        let server_ch = pair.server.assert_accept();
+        // The dialer answers the first flight of the acceptor. Hold that answer back.
+        pair.client.drive(pair.time);
+        pair.client.delay_outbound();
+
+        let now = pair.time;
+        pair.server
+            .connections
+            .get_mut(&server_ch)
+            .unwrap()
+            .close(now, 0u32.into(), Bytes::new());
+        for _ in 0..100 {
+            pair.time += Duration::from_millis(100);
+            pair.drive_server();
+            pair.client.inbound.drain().for_each(drop);
+        }
+        assert_eq!(pair.server.open_connections(), 0, "the acceptor forgot it");
+
+        pair.client.finish_delay();
+        pair.drive_client();
+        pair.time += Duration::from_secs(1);
+        pair.drive_server();
+        incoming += seen.load(Ordering::SeqCst) - 1;
+    }
+    assert_eq!(incoming, 0, "late datagrams handed to the application");
+}
+
+/// The counterpart of [`drop_initial_that_fails_authentication`]: an Initial that authenticates
+/// still reaches the application, and the connection completes.
+#[test]
+fn valid_initial_reaches_the_application() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let seen = Arc::new(AtomicUsize::new(0));
+    pair.server.handle_incoming = Box::new({
+        let seen = seen.clone();
+        move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            IncomingConnectionBehavior::Accept
+        }
+    });
+
+    let client_ch = pair.begin_connect(client_config());
+    pair.drive();
+    let server_ch = pair.server.assert_accept();
+    pair.finish_connect(client_ch, server_ch);
+
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn reject_manually() {
     let _guard = subscribe();
@@ -3617,7 +4376,8 @@ fn datagram_gso() {
     let final_transmit_count = pair.client_conn_mut(client_ch).stats().transmits_tx;
     let final_bytes = pair.client_conn_mut(client_ch).stats().udp_tx.bytes;
     assert_eq!(final_transmit_count - initial_transmit_count, 1);
-    // Expected overhead: flags + CID + PN + tag + frame type + frame length = 1 + 8 + 1 + 16 + 1 + 2 = 29
+    // Expected overhead:
+    //    flags + CID + PN + tag + frame type + frame length = 1 + 8 + 1 + 16 + 1 + 2 = 29
     assert_eq!(
         final_bytes - initial_bytes,
         ((29 + DATAGRAM_LEN) * DATAGRAMS) as u64
@@ -3679,7 +4439,8 @@ fn pad_to_mtu() {
     pair.server.capture_inbound_packets = true;
 
     info!("sending");
-    // Send two datagrams significantly smaller than MTU, but large enough to require two UDP datagrams.
+    // Send two datagrams significantly smaller than MTU, but large enough to require two UDP
+    // datagrams.
     const LEN_1: usize = 800;
     const LEN_2: usize = 600;
     pair.client_datagrams(client_ch)
@@ -4209,7 +4970,7 @@ fn oversized_datagrams_trigger_unblock() {
 
     assert_eq!(
         pair.client_datagrams(client_ch).send_buffer_space(),
-        send_buffer_size,
+        send_buffer_size - size_of::<Datagram>(),
         "expected the send buffer to be empty after too large datagrams were dropped",
     );
     match pair.client_conn_mut(client_ch).poll() {
@@ -4339,6 +5100,291 @@ fn handshake_confirmation_no_resumption_shortcut() {
     assert_matches!(pair.client_conn_mut(ch).poll(), None);
 }
 
+/// A CONNECTION_CLOSE frame of type 0x1d must be rejected in an Initial packet.
+///
+/// RFC 9000 §12.4 Table 3 lists CONNECTION_CLOSE with the packet-type marker `ih01`, defined as
+/// "Only a CONNECTION_CLOSE frame of type 0x1c can appear in Initial or Handshake packets", and
+/// §12.4 requires that "An endpoint MUST treat receipt of a frame in a packet type that is not
+/// permitted as a connection error of type PROTOCOL_VIOLATION". §12.5 repeats the rule:
+/// "CONNECTION_CLOSE frames signaling application errors (type 0x1d) MUST only appear in the
+/// application data packet number space."
+#[test]
+fn application_close_in_initial_is_rejected() {
+    let _guard = subscribe();
+    let server_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 4433);
+    let mut client = Endpoint::new(Arc::new(EndpointConfig::default()), None, true);
+    let now = Instant::now();
+    let (_, mut conn) = client
+        .connect(now, client_config(), server_addr, "localhost")
+        .unwrap();
+
+    // Grab the client's Initial packet so we can learn the connection IDs and version it chose.
+    let mut buf = Vec::new();
+    let transmit = conn
+        .poll_transmit(now, NonZeroUsize::MIN, &mut buf)
+        .expect("client should send an Initial packet");
+    let initial = &buf[..transmit.size];
+    // Long header: flags(1) version(4) dcid_len(1) dcid scid_len(1) scid ...
+    let version = u32::from_be_bytes(initial[1..5].try_into().unwrap());
+    let dcid_len = initial[5] as usize;
+    let orig_dst_cid = ConnectionId::new(&initial[6..6 + dcid_len]);
+    let scid_len = initial[6 + dcid_len] as usize;
+    let client_cid = ConnectionId::new(&initial[7 + dcid_len..7 + dcid_len + scid_len]);
+
+    // Forge a server Initial packet whose payload is a single APPLICATION_CLOSE (0x1d) frame.
+    // Initial packets are protected with keys derived from the client's original destination
+    // connection ID, which travels in the clear, so anyone who observes the handshake can do this.
+    let keys = server_config()
+        .crypto
+        .initial_keys(version, orig_dst_cid)
+        .unwrap();
+    let number = PacketNumber::U8(0);
+    let header = Header::Initial(InitialHeader {
+        dst_cid: client_cid,
+        src_cid: ConnectionId::new(&[]),
+        token: Bytes::new(),
+        number,
+        version,
+    });
+    let mut packet = Vec::new();
+    let partial = header.encode(&mut packet);
+    let header_len = packet.len();
+    // APPLICATION_CLOSE: type 0x1d, Error Code (varint) = 42, Reason Phrase Length (varint) = 0
+    packet.extend_from_slice(&[0x1d, 0x2a, 0x00]);
+    // PADDING, so that the packet is long enough for header protection sampling
+    packet.resize(header_len + 16, 0);
+    // Room for the AEAD tag
+    packet.resize(packet.len() + keys.packet.local.tag_len(), 0);
+    partial.finish(
+        &mut packet,
+        keys.header.local.as_ref(),
+        Some((0, PathId::ZERO, keys.packet.local.as_ref())),
+    );
+
+    let event = client.handle(
+        now,
+        FourTuple {
+            remote: server_addr,
+            local_ip: None,
+        },
+        None,
+        BytesMut::from(&packet[..]),
+        &mut buf,
+    );
+    let Some(DatagramEvent::ConnectionEvent(_, event)) = event else {
+        panic!("forged Initial packet was not routed to the connection");
+    };
+    conn.handle_event(event);
+
+    assert_matches!(
+        conn.poll(),
+        Some(Event::ConnectionLost {
+            reason: ConnectionError::TransportError(TransportError {
+                code: TransportErrorCode::PROTOCOL_VIOLATION,
+                ..
+            })
+        })
+    );
+}
+
+/// A controller whose window is effectively unbounded but which always reports a low pacing
+/// rate, so the only thing that can ever block a send is the pacer. Counts how many times the
+/// connection reports the spec's `C.is_cwnd_limited` signal.
+#[derive(Debug)]
+struct PacingOnlyController {
+    cwnd_limited_reports: Arc<AtomicU64>,
+}
+
+impl Controller for PacingOnlyController {
+    fn on_cwnd_limited(&mut self) {
+        self.cwnd_limited_reports.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost: u64,
+    ) {
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window: self.window(),
+            ssthresh: None,
+            // 1 Mbit/s in bytes/sec: low enough that a bulk transfer is pacing-blocked almost
+            // continuously.
+            pacing_rate: Some(125_000),
+            send_quantum: Some(2 * 1200),
+            bandwidth_estimate: None,
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(Self {
+            cwnd_limited_reports: self.cwnd_limited_reports.clone(),
+        })
+    }
+
+    fn initial_window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+struct PacingOnlyConfig {
+    cwnd_limited_reports: Arc<AtomicU64>,
+}
+
+impl ControllerFactory for PacingOnlyConfig {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(PacingOnlyController {
+            cwnd_limited_reports: self.cwnd_limited_reports.clone(),
+        })
+    }
+}
+
+/// `C.is_cwnd_limited` means the sender filled the congestion window. A flow held back by
+/// pacing is not cwnd-limited and a paced controller such as BBR3 is pacing-limited by
+/// design, so conflating the two pins the signal true and breaks the decisions built on it.
+#[test]
+fn cwnd_limited_is_not_reported_when_only_pacing_blocks() {
+    let _guard = subscribe();
+    let reports = Arc::new(AtomicU64::new(0));
+
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(PacingOnlyConfig {
+        cwnd_limited_reports: reports.clone(),
+    }));
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_cfg);
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+    pair.drive();
+
+    assert_eq!(
+        reports.load(Ordering::Relaxed),
+        0,
+        "connection reported cwnd-limited while only pacing was holding sends back"
+    );
+}
+
+/// A controller that never limits the window or the rate, but reports a small send quantum, so
+/// the quantum is the only thing that can bound an aggregate handed to the NIC.
+#[derive(Debug, Clone)]
+struct FixedQuantumController {
+    send_quantum: u64,
+}
+
+impl Controller for FixedQuantumController {
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost: u64,
+    ) {
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window: self.window(),
+            ssthresh: None,
+            // 1 GB/s: high enough that the pacer never delays within a single batch.
+            pacing_rate: Some(1_000_000_000),
+            send_quantum: Some(self.send_quantum),
+            bandwidth_estimate: None,
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for FixedQuantumController {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        Box::new((*self).clone())
+    }
+}
+
+/// `C.send_quantum` bounds the size of one aggregate scheduled and transmitted together, which
+/// for a GSO batch means the number of datagrams written in a single call.
+#[test]
+fn send_quantum_bounds_the_gso_batch() {
+    /// Datagrams the reported quantum should permit per batch.
+    const QUANTUM_DATAGRAMS: usize = 3;
+    /// Datagrams the caller is willing to accept, well above the quantum.
+    const MAX_DATAGRAMS: NonZeroUsize = NonZeroUsize::new(10).expect("non zero");
+
+    let _guard = subscribe();
+
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(FixedQuantumController {
+        send_quantum: QUANTUM_DATAGRAMS as u64 * DEFAULT_MTU as u64,
+    }));
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_cfg);
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    pair.client_send(client_ch, s)
+        .write(&[42; 64 * 1024])
+        .unwrap();
+
+    let now = pair.time;
+    let mut buf = Vec::new();
+    let transmit = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, MAX_DATAGRAMS, &mut buf)
+        .expect("a stream write must produce a transmit");
+
+    let datagrams = match transmit.segment_size {
+        Some(segment_size) => buf.len().div_ceil(segment_size),
+        None => 1,
+    };
+    assert!(
+        datagrams <= QUANTUM_DATAGRAMS,
+        "batched {datagrams} datagrams, over the {QUANTUM_DATAGRAMS} the send quantum allows"
+    );
+}
+
 /// This test used to fail due to incorrectly encoding frame::MaybeFrame::None
 /// as 8 bytes of zeroes, instead of a single zero byte that's the correct
 /// representation of a minimal zero as QUIC varint.
@@ -4382,12 +5428,11 @@ fn regression_maybe_frame_roundtrip() {
 
 /// Regression test simulating a situation that would trigger an unreachable! in noq.
 ///
-/// - noq expects that there always is a `ConnectionError` set at the end of draining
-///   a connection.
-/// - When the connection close is generated within noq-proto (or received remotely),
-///   then this error in noq is populated via connection events.
-/// - This test simulates a situation in which noq-proto would not generate a
-///   `ConnectionLost` event for a connection that has drained.
+/// - noq expects that there always is a `ConnectionError` set at the end of draining a connection.
+/// - When the connection close is generated within noq-proto (or received remotely), then this
+///   error in noq is populated via connection events.
+/// - This test simulates a situation in which noq-proto would not generate a `ConnectionLost` event
+///   for a connection that has drained.
 ///
 /// The issue is a race condition between `move_to_closed` and `move_to_draining(None)`.
 /// The latter overwrites the error from the former, making it impossible to generate a
@@ -4484,7 +5529,7 @@ fn timely_graceful_close() {
 #[test]
 fn initial_tail_loss_probe() {
     let _guard = subscribe();
-    let (mut pair, client_cfg) = ConnPair::builder().disable_mtud_discovery().build_pair();
+    let (mut pair, client_cfg) = ConnPair::builder().build_pair();
 
     pair.begin_connect(client_cfg);
     pair.step();
@@ -4525,19 +5570,16 @@ fn throughput() -> TestResult {
 
     let _guard = subscribe();
     let mut pair = ConnPair::builder()
-        .with_routes(
-            BwLimitedRouting::new(
-                Pair::CLIENT_ADDR,
-                Pair::SERVER_ADDR,
-                crate::Instant::now(),
-                BwLimitConfig {
-                    bytes_per_second: BPS_LIMIT,
-                    buffer_size: 50 * 1500, // buffer that fits ~50 full packets
-                    latency: Duration::from_millis(3),
-                },
-            )
-            .into(),
-        )
+        .with_routes(BwLimitedRouting::new(
+            Pair::CLIENT_ADDR,
+            Pair::SERVER_ADDR,
+            Instant::now(),
+            BwLimitConfig {
+                bytes_per_second: BPS_LIMIT,
+                buffer_size: 50 * 1500, // buffer that fits ~50 full packets
+                latency: Duration::from_millis(3),
+            },
+        ))
         .connect();
 
     let mut bytes_to_send = TOTAL_BYTES;
@@ -4591,7 +5633,7 @@ fn send_bytes(mut send_stream: crate::SendStream<'_>, bytes_to_send: &mut usize)
             Ok(written) => {
                 *bytes_to_send -= written;
             }
-            Err(crate::WriteError::Blocked) => return Ok(()),
+            Err(WriteError::Blocked) => return Ok(()),
             Err(e) => panic!("{e:?}"),
         }
     }
@@ -4600,14 +5642,14 @@ fn send_bytes(mut send_stream: crate::SendStream<'_>, bytes_to_send: &mut usize)
             Ok(written) => {
                 *bytes_to_send -= written;
             }
-            Err(crate::WriteError::Blocked) => return Ok(()),
+            Err(WriteError::Blocked) => return Ok(()),
             Err(e) => panic!("{e:?}"),
         }
     }
     Ok(())
 }
 
-fn recv_bytes(mut recv_stream: crate::RecvStream<'_>, bytes_received: &mut usize) {
+fn recv_bytes(mut recv_stream: RecvStream<'_>, bytes_received: &mut usize) {
     let Ok(mut chunks) = recv_stream.read(true) else {
         return;
     };
@@ -4616,4 +5658,811 @@ fn recv_bytes(mut recv_stream: crate::RecvStream<'_>, bytes_received: &mut usize
     }
     // The callee needs to immediately pair.step()
     let _ = chunks.finalize();
+}
+
+/// Regression test for when loss probes were coalesced, causing a `max_size >= min_size`
+/// assert to fail.
+///
+/// This test used to send a bunch of Initial packets coalesced together because we
+/// didn't properly advance the space_id when coalescing.
+///
+/// To trigger the actual assertion, 20-byte CIDs and a retry token in the header were used.
+/// The MIN_PACKET_SIZE check doesn't take the retry token in initial packet headers into
+/// account, thus it doesn't properly decide to not coalesce.
+///
+/// To fix this, we properly advance the space_id when coalescing packets.
+#[test]
+fn regression_initial_coalescing_large_cid() {
+    let _guard = subscribe();
+
+    let mut endpoint_config = EndpointConfig::default();
+    endpoint_config.cid_generator(Arc::new(|| Box::new(RandomConnectionIdGenerator::new(20))));
+
+    let mut pair = Pair::new(Arc::new(endpoint_config), server_config());
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let _client_ch = pair.begin_connect(client_config());
+
+    pair.drive_client();
+    pair.drive_server();
+    pair.drive_client();
+    pair.advance_time();
+    pair.drive_client();
+    pair.drive_server();
+
+    // Trigger loss probes, thus re-sending packets from the Initial space by moving forward
+    // in time a bit:
+    pair.time += Duration::from_secs(5);
+    pair.drive_client(); // this used to try to build a packet without enough datagram space
+}
+
+/// A CONNECTION_CLOSE written while more than one packet number space still has keys hands
+/// its datagram to the next space to coalesce into, without checking that what is left of
+/// the datagram can hold another packet.
+///
+/// A client pads its Initial CONNECTION_CLOSE packet to `MIN_INITIAL_SIZE`. With an
+/// `initial_mtu` above `MIN_INITIAL_SIZE` that leaves a tail smaller than a packet, and the
+/// Handshake space used to write into that tail: a failed `MIN_PACKET_SPACE` debug assertion
+/// in the debug profile, a packet written past the end of the datagram in the release
+/// profile.
+///
+/// The tail has to stay below `MIN_PACKET_SPACE`, above that it holds a whole packet and
+/// coalescing into it is fine. `min_mtu` at `MIN_INITIAL_SIZE` and an `initial_mtu` of 1250
+/// leave 50 bytes.
+#[test]
+fn close_during_handshake_does_not_coalesce_into_a_too_small_datagram_tail() {
+    let _guard = subscribe();
+
+    const MIN_MTU: u16 = MIN_INITIAL_SIZE;
+    const MTU: u16 = 1250;
+
+    let mut transport = TransportConfig::default();
+    transport.min_mtu(MIN_MTU);
+    transport.initial_mtu(MTU);
+    transport.mtu_discovery_config(None);
+    let transport = Arc::new(transport);
+
+    let mut server_cfg = server_config();
+    server_cfg.transport = transport.clone();
+    let mut pair = Pair::new(Default::default(), server_cfg);
+
+    let mut client_cfg = client_config();
+    client_cfg.transport = transport;
+
+    // The client's Initial goes out and the server's flight comes back, but the client only
+    // *receives* it: it now has Handshake keys while still holding its Initial keys, because
+    // a client discards those when it sends its first Handshake packet, which it has not
+    // done yet.
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    pair.drive_server();
+
+    let now = pair.time;
+    pair.client.drive_incoming(now);
+    let events: Vec<_> = pair
+        .client
+        .conn_events
+        .remove(&client_ch)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let conn = pair.client.connections.get_mut(&client_ch).unwrap();
+    for event in events {
+        conn.handle_event(event);
+    }
+    conn.close(now, VarInt::from_u32(42), Bytes::from_static(b"bye"));
+
+    let mut buf = Vec::new();
+    let transmit = conn
+        .poll_transmit(now, NonZeroUsize::new(10).expect("known"), &mut buf)
+        .expect("a CONNECTION_CLOSE is sent");
+
+    // The Initial CONNECTION_CLOSE packet fills its datagram to MIN_INITIAL_SIZE, and the
+    // 50 byte tail that leaves in a MTU sized datagram is not handed on: the Handshake and
+    // Data CONNECTION_CLOSE packets go into a datagram of their own.
+    let segment_size = transmit
+        .segment_size
+        .expect("more than one datagram was written");
+    assert_eq!(
+        segment_size,
+        usize::from(MIN_INITIAL_SIZE),
+        "the datagram carrying the Initial CONNECTION_CLOSE ends at MIN_INITIAL_SIZE"
+    );
+    assert!(
+        transmit.size > segment_size,
+        "expected a CONNECTION_CLOSE in a further space, got {} bytes",
+        transmit.size
+    );
+}
+
+/// Snapshot test to prevent accidentally skipping code-paths related to `sent_packets` stats.
+#[test]
+fn sent_packets_stats_snapshot_test() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let (client_ch, server_ch) = pair.connect();
+    pair.drive();
+
+    let client_stats = pair.client_conn_mut(client_ch).stats();
+    let server_stats = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(client_stats.sent_packets, 13);
+    // Before the first RTT sample the pacer lets the initial window go out in
+    // one burst (`pacing::optimal_capacity`), so the server's
+    // NEW_CONNECTION_IDs leave as 0.5-RTT data right behind its Handshake
+    // flight, instead of waiting for the packet that carries HANDSHAKE_DONE.
+    assert_eq!(server_stats.sent_packets, 11);
+
+    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+    const MSG: &[u8] = b"Hello, World!";
+    pair.client_send(client_ch, s).write(MSG).unwrap();
+    pair.drive();
+
+    let client_stats2 = pair.client_conn_mut(client_ch).stats();
+    let server_stats2 = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(client_stats2.sent_packets, 14);
+    assert_eq!(server_stats2.sent_packets, 12);
+}
+
+#[cfg(feature = "qlog")]
+#[test]
+fn qlog_packet_lost_trigger() {
+    use std::{
+        io::{self, Write},
+        sync::Mutex,
+    };
+
+    use qlog::{
+        events::{EventData, quic::PacketLostTrigger},
+        reader::{Event as QlogEvent, QlogSeqReader},
+    };
+
+    use crate::{ConnectionId, QlogConfig, QlogFactory, Side};
+
+    /// Captures the qlog trace of every connection into one buffer
+    #[derive(Clone, Default)]
+    struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl QlogFactory for SharedBuffer {
+        fn for_connection(
+            &self,
+            _side: Side,
+            _remote: SocketAddr,
+            _initial_dst_cid: ConnectionId,
+            _now: Instant,
+        ) -> Option<QlogConfig> {
+            Some(QlogConfig::new(Box::new(self.clone())))
+        }
+    }
+
+    impl Write for SharedBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let _guard = subscribe();
+    let qlog = SharedBuffer::default();
+    let mut transport = TransportConfig::default();
+    transport
+        .deterministic_packet_numbers(true)
+        .qlog_factory(Arc::new(qlog.clone()));
+    let mut config = client_config();
+    config.transport_config(Arc::new(transport));
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(config);
+    pair.drive();
+
+    // Drop a packet, then deliver fewer later packets than the packet threshold, so that only the
+    // time threshold can declare it lost
+    pair.client_conn_mut(client_ch).ping();
+    pair.client.drive(pair.time);
+    assert_eq!(pair.client.outbound.len(), 1);
+    pair.client.outbound.clear();
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive();
+
+    // Drop a packet, then deliver as many later packets as the packet threshold without advancing
+    // time, so that only the packet threshold can declare it lost
+    pair.client_conn_mut(client_ch).ping();
+    pair.client.drive(pair.time);
+    assert_eq!(pair.client.outbound.len(), 1);
+    pair.client.outbound.clear();
+    for _ in 0..3 {
+        pair.client_conn_mut(client_ch).ping();
+        pair.client.drive(pair.time);
+    }
+    assert_eq!(pair.client.outbound.len(), 3);
+    pair.drive();
+
+    assert_eq!(
+        pair.client_conn_mut(client_ch)
+            .path_stats(PathId::ZERO)
+            .unwrap()
+            .lost_packets,
+        2
+    );
+    let triggers = QlogSeqReader::new(Box::new(&qlog.0.lock().unwrap()[..]))
+        .unwrap()
+        .filter_map(|event| match event {
+            QlogEvent::Qlog(event) => match event.data {
+                EventData::QuicPacketLost(lost) => lost.trigger,
+                _ => None,
+            },
+            QlogEvent::Json(_) => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        triggers,
+        [
+            PacketLostTrigger::TimeThreshold,
+            PacketLostTrigger::ReorderingThreshold
+        ]
+    );
+}
+
+/// Builds an encrypted client Initial packet padded to `size` bytes.
+///
+/// `reserved_bits` is OR-ed into the first header byte before applying header protection,
+/// allowing tests to construct packets that decrypt validly but fail header validation.
+fn forged_initial(
+    server_config: &ServerConfig,
+    number: u8,
+    reserved_bits: u8,
+    frames: &[u8],
+    size: usize,
+) -> Vec<u8> {
+    let version = DEFAULT_SUPPORTED_VERSIONS[0];
+    let dst_cid = ConnectionId::new(&[1; 8]);
+    let keys = server_config.crypto.initial_keys(version, dst_cid).unwrap();
+    let mut packet = Vec::new();
+    let partial = Header::Initial(InitialHeader {
+        dst_cid,
+        src_cid: ConnectionId::new(&[2; 8]),
+        token: Bytes::new(),
+        number: PacketNumber::U8(number),
+        version,
+    })
+    .encode(&mut packet);
+    packet[0] |= reserved_bits;
+    packet.extend_from_slice(frames);
+    packet.resize(size, 0);
+    partial.finish(
+        &mut packet,
+        keys.header.remote.as_ref(),
+        Some((u64::from(number), PathId::ZERO, keys.packet.remote.as_ref())),
+    );
+    packet
+}
+
+/// Encoded `CONNECTION_CLOSE` frame with error code `PROTOCOL_VIOLATION` and no reason phrase.
+const CONNECTION_CLOSE_FRAME: [u8; 4] = [0x1c, 0x0a, 0x00, 0x00];
+const PING_FRAME: [u8; 1] = [0x01];
+/// Mask for the two reserved bits in a long header's first byte.
+const RESERVED_BITS: u8 = 0x0c;
+
+/// Verifies that a malformed packet received while draining is ignored rather than
+/// transitioning the connection back to the closed state.
+///
+/// Regression test for ANT-2026-KWYYCIMM: a transport error from set reserved header bits on a
+/// draining connection previously tried to transition from draining to closed, which panicked.
+#[test]
+fn draining_connection_ignores_protocol_violation() {
+    let _guard = subscribe();
+    let network_path = FourTuple {
+        remote: "[::2]:7890".parse().unwrap(),
+        local_ip: None,
+    };
+    let server_config = Arc::new(server_config());
+    let mut server = Endpoint::new(Default::default(), Some(server_config.clone()), true);
+    let now = Instant::now();
+    let size = usize::from(MIN_INITIAL_SIZE);
+    let mut buf = Vec::new();
+
+    let close = forged_initial(&server_config, 0, 0, &CONNECTION_CLOSE_FRAME, size);
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        server.handle(now, network_path, None, close[..].into(), &mut buf)
+    else {
+        panic!("expected a new connection");
+    };
+    let (_, mut conn) = server.accept(incoming, now, &mut buf, None).unwrap();
+    assert!(conn.is_draining());
+
+    let reserved_bits_set = forged_initial(&server_config, 1, RESERVED_BITS, &PING_FRAME, size);
+    let Some(DatagramEvent::ConnectionEvent(_, event)) = server.handle(
+        now,
+        network_path,
+        None,
+        reserved_bits_set[..].into(),
+        &mut buf,
+    ) else {
+        panic!("expected an event for the connection");
+    };
+    conn.handle_event(event);
+    assert!(conn.is_draining());
+}
+
+/// Same scenario as [`draining_connection_ignores_protocol_violation`], but with both Initial
+/// packets coalesced into a single datagram so that both are processed during [`Endpoint::accept`].
+#[test]
+fn draining_connection_ignores_coalesced_protocol_violation() {
+    let _guard = subscribe();
+    let network_path = FourTuple {
+        remote: "[::2]:7890".parse().unwrap(),
+        local_ip: None,
+    };
+    let server_config = Arc::new(server_config());
+    let mut server = Endpoint::new(Default::default(), Some(server_config.clone()), true);
+    let now = Instant::now();
+    let half = usize::from(MIN_INITIAL_SIZE) / 2;
+    let mut buf = Vec::new();
+
+    let mut datagram = forged_initial(&server_config, 0, 0, &CONNECTION_CLOSE_FRAME, half);
+    datagram.extend(forged_initial(
+        &server_config,
+        1,
+        RESERVED_BITS,
+        &PING_FRAME,
+        half,
+    ));
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        server.handle(now, network_path, None, datagram[..].into(), &mut buf)
+    else {
+        panic!("expected a new connection");
+    };
+    let (_, conn) = server.accept(incoming, now, &mut buf, None).unwrap();
+    assert!(conn.is_draining());
+}
+
+/// A controller that paces at 12 kB/s: one datagram of 1200 bytes every 100 ms, as the pacer of a
+/// connection that has sent a lot allows.
+#[derive(Clone, Debug)]
+struct SlowPacer;
+
+impl Controller for SlowPacer {
+    fn on_congestion_event(
+        &mut self,
+        _now: Instant,
+        _sent: Instant,
+        _is_persistent_congestion: bool,
+        _is_ecn: bool,
+        _lost_bytes: u64,
+        _largest_lost: u64,
+    ) {
+    }
+
+    fn on_mtu_update(&mut self, _new_mtu: u16) {}
+
+    fn window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        ControllerMetrics {
+            congestion_window: self.window(),
+            ssthresh: None,
+            pacing_rate: Some(12_000),
+            send_quantum: None,
+            bandwidth_estimate: None,
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        u64::MAX / 2
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+impl ControllerFactory for SlowPacer {
+    fn build(self: Arc<Self>, _now: Instant, _current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Self)
+    }
+}
+
+/// The levels of the packets in one datagram, in order of appearance.
+fn packet_levels(pair: &Pair, datagram: &[u8]) -> Vec<EncryptionLevel> {
+    let cid_parser =
+        FixedLengthConnectionIdParser::new(RandomConnectionIdGenerator::default().cid_len());
+    let mut levels = Vec::new();
+    let mut next = Some(BytesMut::from(datagram));
+    while let Some(data) = next {
+        let (decode, remaining) = PartialDecode::new(
+            data,
+            &cid_parser,
+            DEFAULT_SUPPORTED_VERSIONS,
+            pair.client.config().grease_quic_bit,
+        )
+        .expect("the datagram decodes");
+        levels.extend(decode.encryption_level());
+        next = remaining;
+    }
+    levels
+}
+
+/// Drive the client once, and return the level of each packet it sent in that step. The client
+/// reads what is due for it first.
+fn drive_client_levels(pair: &mut Pair) -> Vec<EncryptionLevel> {
+    let now = pair.time;
+    pair.client.drive(now);
+    let levels = pair
+        .client
+        .outbound
+        .iter()
+        .flat_map(|(_, datagram)| packet_levels(pair, datagram))
+        .collect();
+    pair.drive_client();
+    levels
+}
+
+/// Drive the client until its connection is drained. The server reads what the client sends, and
+/// what the server sends back is not delivered to the client. Returns the level of each packet
+/// the client sent.
+fn drive_client_until_drained(
+    pair: &mut Pair,
+    client_ch: ConnectionHandle,
+) -> Vec<EncryptionLevel> {
+    let mut levels = Vec::new();
+    for _ in 0..10_000 {
+        levels.extend(drive_client_levels(pair));
+        pair.drive_server();
+        pair.client.inbound.clear();
+        if pair.client_conn_mut(client_ch).is_drained() {
+            return levels;
+        }
+        assert!(
+            pair.advance_time(),
+            "the client has a timer while it closes"
+        );
+    }
+    panic!("the client connection never drained");
+}
+
+/// Hand the flight of the server to a client without letting the client answer. The client then
+/// holds its Initial and Handshake keys, and it has an RTT sample, so the pacer holds its
+/// sends back.
+fn client_with_handshake_keys(pair: &mut Pair, latency: Duration) -> ConnectionHandle {
+    pair.routes.set_latency(latency);
+    let mut transport = TransportConfig::default();
+    transport.congestion_controller_factory(Arc::new(SlowPacer));
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(transport);
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    // The Initial packet of the client reaches the server, and the flight of the server comes
+    // back. The client does not run before the flight is due, so its timers do not fire first.
+    while pair
+        .client
+        .inbound
+        .next_recv_time()
+        .is_none_or(|time| time > pair.time)
+    {
+        pair.drive_server();
+        assert!(pair.advance_time());
+    }
+
+    let now = pair.time;
+    pair.client.drive_incoming(now);
+    let events: Vec<_> = pair
+        .client
+        .conn_events
+        .remove(&client_ch)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let conn = pair.client.connections.get_mut(&client_ch).unwrap();
+    for event in events {
+        conn.handle_event(event);
+    }
+    client_ch
+}
+
+/// A client that closes with Initial and Handshake keys sends one CONNECTION_CLOSE in each of the
+/// two spaces. The pacer delays the second packet. The Initial packet must not be sent again
+/// while the Handshake packet waits: a peer that reads only the Handshake packet would never
+/// see the close.
+#[test]
+fn close_sends_one_packet_in_each_space() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = client_with_handshake_keys(&mut pair, Duration::from_millis(300));
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    // A packet of the server in flight would make the client answer it with another close: that is
+    // the reply to incoming packets that RFC 9000 10.2.1 allows. This test has none.
+    pair.client.inbound.clear();
+    let levels = drive_client_until_drained(&mut pair, client_ch);
+
+    let count = |level| levels.iter().filter(|l| **l == level).count();
+    assert_eq!(count(EncryptionLevel::Initial), 1, "{levels:?}");
+    assert_eq!(count(EncryptionLevel::Handshake), 1, "{levels:?}");
+}
+
+/// A server that has dropped its Handshake keys reads the CONNECTION_CLOSE in the 1-RTT space
+/// only. The client sends its close while the HANDSHAKE_DONE of the server is still in flight, so
+/// it holds Handshake and 1-RTT keys. The Handshake packet goes first, then the 1-RTT packet. This
+/// is a guard: it is green before the fix too, because the packets of these 2 spaces are small and
+/// the pacer lets them go out together.
+#[test]
+fn close_reaches_a_server_that_dropped_its_handshake_keys() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = client_with_handshake_keys(&mut pair, Duration::from_millis(300));
+    // The client answers: its Finished goes out, and it drops its Initial keys. The server reads it
+    // and drops its Handshake keys. What the server sends back is not delivered to the client.
+    let server_ch = pair.server.assert_accept();
+    for _ in 0..100 {
+        pair.drive_client();
+        pair.drive_server();
+        if !pair.server_conn_mut(server_ch).is_handshaking() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+    assert!(
+        !pair.server_conn_mut(server_ch).is_handshaking(),
+        "the server finished its handshake and dropped its Handshake keys"
+    );
+    // The HANDSHAKE_DONE of the server is still in flight to the client.
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    drive_client_until_drained(&mut pair, client_ch);
+
+    let server = pair.server_conn_mut(server_ch);
+    assert!(
+        server.is_draining() || server.is_drained(),
+        "the server never read the close"
+    );
+}
+
+/// With only Initial keys, one CONNECTION_CLOSE goes out in the Initial space. Nothing else.
+#[test]
+fn close_with_only_initial_keys_sends_one_packet() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.routes.set_latency(Duration::from_millis(600));
+    let client_ch = pair.begin_connect(client_config());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    let levels = drive_client_until_drained(&mut pair, client_ch);
+
+    assert_eq!(
+        levels
+            .iter()
+            .filter(|l| **l == EncryptionLevel::Initial)
+            .count(),
+        1,
+        "{levels:?}"
+    );
+    assert!(
+        levels.iter().all(|l| *l == EncryptionLevel::Initial),
+        "{levels:?}"
+    );
+}
+
+/// A client that holds 0-RTT keys, and no 1-RTT keys, closes in the Initial space only: a close
+/// cannot go in the Data space without 1-RTT keys. The pending close must then end after the
+/// Initial close, and not wait for a space that cannot send it.
+#[test]
+fn close_with_zero_rtt_keys_sends_one_initial_packet() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.server.handle_incoming = Box::new(validate_incoming);
+    let config = client_config();
+
+    let first_ch = pair.begin_connect(config.clone());
+    pair.drive();
+    pair.server.assert_accept();
+    let now = pair.time;
+    pair.client_conn_mut(first_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.drive();
+
+    pair.routes.as_basic_mut().client_addr = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1);
+    pair.routes.set_latency(Duration::from_millis(600));
+    let client_ch = pair.begin_connect(config);
+    assert!(pair.client_conn_mut(client_ch).has_0rtt());
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    let levels = drive_client_until_drained(&mut pair, client_ch);
+
+    assert_eq!(
+        levels
+            .iter()
+            .filter(|l| **l == EncryptionLevel::Initial)
+            .count(),
+        1,
+        "{levels:?}"
+    );
+    assert!(
+        levels
+            .iter()
+            .all(|l| matches!(l, EncryptionLevel::Initial | EncryptionLevel::ZeroRtt)),
+        "{levels:?}"
+    );
+}
+
+/// A connection that reads a CONNECTION_CLOSE of its peer is draining, and a draining connection
+/// sends nothing, not even a CONNECTION_CLOSE that its own close left pending in a space. The
+/// pacer holds that close back, and the peer close arrives before it is due.
+#[test]
+fn draining_connection_sends_nothing() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    let client_ch = client_with_handshake_keys(&mut pair, Duration::from_millis(300));
+    let server_ch = pair.server.assert_accept();
+
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.server_conn_mut(server_ch)
+        .close(now, VarInt(0), Bytes::new());
+    pair.routes.set_latency(Duration::from_millis(10));
+
+    let mut sent_while_draining = Vec::new();
+    let mut was_draining = false;
+    for _ in 0..10_000 {
+        let now = pair.time;
+        pair.client.drive(now);
+        was_draining |= pair.client_conn_mut(client_ch).is_draining();
+        if was_draining {
+            for (_, datagram) in &pair.client.outbound {
+                sent_while_draining.extend(packet_levels(&pair, datagram));
+            }
+        }
+        pair.drive_client();
+        pair.drive_server();
+        if pair.client_conn_mut(client_ch).is_drained() {
+            break;
+        }
+        assert!(pair.advance_time());
+    }
+
+    assert!(
+        was_draining,
+        "the client never read the close of the server"
+    );
+    assert_eq!(
+        sent_while_draining,
+        vec![],
+        "the draining client sent packets"
+    );
+}
+
+/// Verifies that receiving a `CONNECTION_CLOSE` in the first Initial packet arms the close
+/// timer, so the connection finishes draining even when the idle timeout is disabled.
+#[test]
+fn close_in_first_packet_drains_after_close_timer() {
+    let _guard = subscribe();
+    let network_path = FourTuple {
+        remote: "[::2]:7890".parse().unwrap(),
+        local_ip: None,
+    };
+    let mut server_config = server_config();
+    Arc::get_mut(&mut server_config.transport)
+        .unwrap()
+        .max_idle_timeout(None);
+    let server_config = Arc::new(server_config);
+    let mut server = Endpoint::new(Default::default(), Some(server_config.clone()), true);
+    let now = Instant::now();
+    let size = usize::from(MIN_INITIAL_SIZE);
+    let mut buf = Vec::new();
+
+    let close = forged_initial(&server_config, 0, 0, &CONNECTION_CLOSE_FRAME, size);
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        server.handle(now, network_path, None, close[..].into(), &mut buf)
+    else {
+        panic!("expected a new connection");
+    };
+    let (_, mut conn) = server.accept(incoming, now, &mut buf, None).unwrap();
+    assert!(conn.is_draining());
+
+    let deadline = conn
+        .poll_timeout()
+        .expect("a draining connection must have a deadline");
+    assert!(deadline > now);
+    conn.handle_timeout(deadline);
+    assert!(conn.is_drained());
+}
+/// A client and a server whose Handshake packet fills a datagram of its own: the certificate of the
+/// server has so many names that it does not coalesce with the Initial packet.
+fn pair_with_a_large_server_flight() -> (Pair, ClientConfig) {
+    let names: Vec<alloc::string::String> =
+        core::iter::once(alloc::string::String::from("localhost"))
+            .chain((0..40).map(|n| alloc::format!("host-{n}.example.test")))
+            .collect();
+    let key = rcgen::generate_simple_self_signed(names).unwrap();
+    let server_cfg = server_config_with_cert(
+        key.cert.der().clone(),
+        rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into()),
+    );
+    let client_cfg = client_config_with_certs(vec![key.cert.der().clone()]);
+    (Pair::new(Default::default(), server_cfg), client_cfg)
+}
+
+/// Deliver the datagrams that wait for the client in the reverse order.
+fn reverse_inbound_of_client(pair: &mut Pair) {
+    let flight: Vec<_> = pair.client.inbound.drain().collect();
+    for (n, (time, inbound)) in flight.into_iter().rev().enumerate() {
+        pair.client
+            .inbound
+            .push(time + Duration::from_micros(n as u64), inbound);
+    }
+}
+
+/// The Handshake packet of the server reaches the client before the Initial packet that gives
+/// the keys to read it. The client keeps the packet until the keys arrive: the handshake does not
+/// wait for a probe timeout of the server.
+#[test]
+fn handshake_packet_before_its_keys_does_not_cost_a_probe_timeout() {
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = pair_with_a_large_server_flight();
+    pair.routes.set_latency(Duration::from_millis(100));
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    while pair.client.inbound.next_recv_time().is_none() {
+        pair.drive_server();
+        assert!(pair.advance_time(), "the server never answered");
+    }
+    reverse_inbound_of_client(&mut pair);
+
+    let first = packet_levels(&pair, &pair.client.inbound[0].packet);
+    assert!(
+        !first.contains(&EncryptionLevel::Initial),
+        "the first datagram of the client carries {first:?}"
+    );
+
+    let start = pair.time;
+    while pair.client_conn_mut(client_ch).is_handshaking() {
+        assert!(pair.step(), "the handshake stalled");
+    }
+    let elapsed = pair.time - start;
+    assert!(
+        elapsed < Duration::from_millis(150),
+        "the handshake took {elapsed:?}"
+    );
+}
+
+/// The packets that arrive before their keys are kept up to a bound. A fifth packet is dropped.
+#[test]
+fn packets_ahead_of_their_keys_are_kept_up_to_a_bound() {
+    let _guard = subscribe();
+    let (mut pair, client_cfg) = pair_with_a_large_server_flight();
+    pair.routes.set_latency(Duration::from_millis(100));
+    let client_ch = pair.begin_connect(client_cfg);
+    pair.drive_client();
+    while pair.client.inbound.next_recv_time().is_none() {
+        pair.drive_server();
+        assert!(pair.advance_time(), "the server never answered");
+    }
+
+    let flight: Vec<_> = pair.client.inbound.drain().collect();
+    let (arrival, ahead) = flight.last().cloned().unwrap();
+    assert!(
+        !packet_levels(&pair, &ahead.packet).contains(&EncryptionLevel::Initial),
+        "the last datagram of the flight holds no Initial packet"
+    );
+    for n in 0..5 {
+        pair.client
+            .inbound
+            .push(arrival + Duration::from_micros(n), ahead.clone());
+    }
+    pair.time = arrival + Duration::from_micros(10);
+    pair.client.drive(pair.time);
+
+    assert_eq!(pair.client_conn_mut(client_ch).undecryptable_len(), 4);
 }

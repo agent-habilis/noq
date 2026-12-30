@@ -1,6 +1,7 @@
-use std::{cmp, net::SocketAddr};
+use alloc::{boxed::Box, vec::Vec};
+use core::{cmp, net::SocketAddr};
 
-use identity_hash::IntMap;
+use identity_hash::IdentityHashable;
 use thiserror::Error;
 use tracing::{debug, trace};
 
@@ -11,7 +12,7 @@ use super::{
     spaces::{PacketNumberSpace, SentPacket},
 };
 use crate::{
-    ConnectionId, Duration, FourTuple, Instant, TIMER_GRANULARITY, TransportConfig,
+    ConnectionId, Duration, FourTuple, Instant, IntMap, TIMER_GRANULARITY, TransportConfig,
     TransportErrorCode, VarInt,
     coding::{self, Decodable, Encodable},
     congestion,
@@ -27,8 +28,8 @@ use qlog::events::quic::RecoveryMetricsUpdated;
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
 pub struct PathId(pub(crate) u32);
 
-impl std::hash::Hash for PathId {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+impl core::hash::Hash for PathId {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         state.write_u32(self.0);
     }
 }
@@ -86,8 +87,8 @@ impl PathId {
     }
 }
 
-impl std::fmt::Display for PathId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for PathId {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.0.fmt(f)
     }
 }
@@ -95,6 +96,20 @@ impl std::fmt::Display for PathId {
 impl<T: Into<u32>> From<T> for PathId {
     fn from(source: T) -> Self {
         Self(source.into())
+    }
+}
+
+/// An internal map key that uses identity hashing for [`PathId`].
+///
+/// Keeps [`IdentityHashable`] out of the public [`PathId`] API.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy, Default)]
+pub(crate) struct PathIdKey(pub(crate) PathId);
+
+impl IdentityHashable for PathIdKey {}
+
+impl core::hash::Hash for PathIdKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        state.write_u32(self.0.0);
     }
 }
 
@@ -125,6 +140,14 @@ impl PathState {
     }
 }
 
+/// The most on-path challenges we remember while waiting for a PATH_RESPONSE.
+///
+/// A path that never validates re-sends a challenge every [`MAX_PTO_INTERVAL`] for as long as
+/// the connection lives, so the history must be bounded. 32 tokens cover 32 * 2 s = 64 s at the
+/// capped retry interval, far longer than a late but valid PATH_RESPONSE can plausibly take.
+/// Past this limit the oldest token is forgotten and a response to it is treated as unknown.
+const MAX_UNCONFIRMED_CHALLENGES: usize = 32;
+
 #[derive(Debug)]
 pub(super) struct SentChallengeInfo {
     /// When was the challenge sent on the wire.
@@ -140,13 +163,13 @@ pub(super) struct SentChallengeInfo {
 /// to a different 4-tuple, in a similar manner as an RFC9000 connection can use "path
 /// migration" to move to a different 4-tuple. There are thus two states we keep for paths:
 ///
-/// - [`PacketNumberSpace`]: The state for a single packet number space, i.e. [`PathId`],
-///   which remains in place across path migrations to different 4-tuples.
+/// - [`PacketNumberSpace`]: The state for a single packet number space, i.e. [`PathId`], which
+///   remains in place across path migrations to different 4-tuples.
 ///
 ///   This is stored in [`PacketSpace::number_spaces`] indexed on [`PathId`].
 ///
-/// - [`PathData`]: The state we keep for each unique 4-tuple within a space. Of note is
-///   that a single [`PathData`] can never belong to a different [`PacketNumberSpace`].
+/// - [`PathData`]: The state we keep for each unique 4-tuple within a space. Of note is that a
+///   single [`PathData`] can never belong to a different [`PacketNumberSpace`].
 ///
 ///   This is stored in [`Connection::paths`] indexed by the current [`PathId`] for which
 ///   space it exists. Either as the primary 4-tuple or as the previous 4-tuple just after a
@@ -172,14 +195,15 @@ pub(super) struct PathData {
     /// no outgoing application data.
     ///
     /// The RFC writes:
-    /// > When bytes in flight is smaller than the congestion window and sending is not pacing limited,
-    /// > the congestion window is underutilized. This can happen due to insufficient application data
-    /// > or flow control limits. When this occurs, the congestion window SHOULD NOT be increased in
-    /// > either slow start or congestion avoidance.
+    /// > When bytes in flight is smaller than the congestion window and sending is not pacing
+    /// > limited, the congestion window is underutilized. This can happen due to insufficient
+    /// > application data or flow control limits. When this occurs, the congestion window SHOULD
+    /// > NOT be increased in either slow start or congestion avoidance.
     ///
     /// (RFC9002, section 7.8)
     ///
-    /// I.e. when app_limited is true, the congestion controller doesn't increase the congestion window.
+    /// I.e. when app_limited is true, the congestion controller doesn't increase the congestion
+    /// window.
     pub(super) app_limited: bool,
 
     /// Whether to trigger sending another PATH_CHALLENGE in the next poll_transmit.
@@ -220,7 +244,8 @@ pub(super) struct PathData {
     pub(super) in_flight: InFlight,
     /// Queue of data that must be sent over this specific [`PathData::generation`] path.
     pub(super) pending: PathRetransmits,
-    /// Observed address frame with the largest sequence number received from the peer on this path.
+    /// Observed address frame with the largest sequence number received from the peer on this
+    /// path.
     pub(super) last_observed_addr_report: Option<ObservedAddr>,
     /// The QUIC-MULTIPATH path status
     pub(super) status: PathStatusState,
@@ -242,7 +267,6 @@ pub(super) struct PathData {
 
     //
     // Per-path idle & keep alive
-    //
     /// Idle timeout for the path
     ///
     /// If expired, the path will be abandoned.  This is different from the connection-wide
@@ -436,6 +460,16 @@ impl PathData {
         };
         debug_assert_eq!(network_path, self.network_path);
         self.unconfirmed_challenges.insert(token, info);
+        if self.unconfirmed_challenges.len() > MAX_UNCONFIRMED_CHALLENGES {
+            let oldest = self
+                .unconfirmed_challenges
+                .iter()
+                .min_by_key(|(_, info)| info.sent_instant)
+                .map(|(token, _)| *token);
+            if let Some(oldest) = oldest {
+                self.unconfirmed_challenges.remove(&oldest);
+            }
+        }
     }
 
     /// Remove `packet` with number `pn` from this path's congestion control counters, or return
@@ -477,14 +511,22 @@ impl PathData {
         if self.unconfirmed_challenges.is_empty() {
             return None;
         }
-        let duration = self.on_path_challenge_expiry();
+        let duration = self.on_path_challenge_pto();
         self.unconfirmed_challenges
             .values()
             .map(|info| info.sent_instant + duration)
             .min()
     }
 
-    pub(super) fn on_path_challenge_expiry(&self) -> Duration {
+    /// The duration after which a PTO expires for an on-path challenge, if sent now.
+    ///
+    /// Since challenges need an on-path response rather than just an ACK that can be sent
+    /// on any path they need a different timer from the
+    /// [`PathTimer::LossDetection`]. Functionally this behaves as the probe timeout
+    /// however.
+    ///
+    /// [`PathTimer::LossDetection`]: super::timer::PathTimer::LossDetection
+    pub(super) fn on_path_challenge_pto(&self) -> Duration {
         let backoff = 2u32.pow(self.lost_challenge_count.min(MAX_BACKOFF_EXPONENT));
         let duration = self.rtt.pto_base() * backoff;
         duration.min(MAX_PTO_INTERVAL)
@@ -520,7 +562,7 @@ impl PathData {
                 // the path as validated though, because for a change in local_ip only we do
                 // not need to re-validate the path.
                 let sent_instant = info.sent_instant;
-                if !std::mem::replace(&mut self.validated, true) {
+                if !core::mem::replace(&mut self.validated, true) {
                     trace!("new path validated");
                 }
                 // Clear any other on-path sent challenges and stop sending new ones.
@@ -597,12 +639,11 @@ impl PathData {
         let metrics = self.congestion.metrics();
         self.pacing.delay(
             smoothed_rtt,
+            self.rtt.has_sample(),
             bytes_to_send,
             self.current_mtu(),
-            metrics.congestion_window,
             now,
-            metrics.send_quantum,
-            metrics.pacing_rate,
+            &metrics,
         )
     }
 
@@ -795,6 +836,11 @@ impl RttEstimator {
         self.smoothed.unwrap_or(self.latest)
     }
 
+    /// Whether an RTT has been measured, or [`Self::get`] is still the initial RTT.
+    pub(crate) fn has_sample(&self) -> bool {
+        self.smoothed.is_some()
+    }
+
     /// Conservative estimate of RTT
     ///
     /// Takes the maximum of smoothed and latest RTT, as recommended
@@ -944,8 +990,8 @@ pub(super) struct InFlight {
     /// Number of packets in flight containing frames other than ACK and PADDING
     ///
     /// This can be 0 even when bytes is not 0 because PADDING frames cause a packet to be
-    /// considered "in flight" by congestion control. However, if this is nonzero, bytes will always
-    /// also be nonzero.
+    /// considered "in flight" by congestion control. However, if this is nonzero, bytes will
+    /// always also be nonzero.
     pub(super) ack_eliciting: u64,
 }
 
@@ -1004,7 +1050,7 @@ impl PathStatusState {
         }
 
         self.local_seq = self.local_seq.saturating_add(1u8);
-        Some(std::mem::replace(&mut self.local_status, status))
+        Some(core::mem::replace(&mut self.local_status, status))
     }
 
     pub(crate) fn seq(&self) -> VarInt {
@@ -1099,6 +1145,13 @@ pub enum PathAbandonReason {
         error_code: VarInt,
     },
     /// We didn't receive a path response in time after opening this path.
+    ///
+    /// This event is no longer emitted, when validation fails a path is only abandoned once
+    /// there's a path timeout and the [`Self::TimedOut`] event will be emitted instead.
+    #[deprecated(
+        since = "1.1.0",
+        note = "This event is no longer emitted, TimedOut will be emitted instead"
+    )]
     ValidationFailed,
     /// We didn't receive any data from the remote within the path's idle timeout.
     TimedOut,
@@ -1121,6 +1174,7 @@ impl PathAbandonReason {
     pub(crate) fn error_code(&self) -> TransportErrorCode {
         match self {
             Self::ApplicationClosed { error_code } => (*error_code).into(),
+            #[allow(deprecated)]
             Self::ValidationFailed | Self::TimedOut | Self::UnusableAfterNetworkChange => {
                 TransportErrorCode::PATH_UNSTABLE_OR_POOR
             }
@@ -1135,7 +1189,8 @@ pub enum SetPathStatusError {
     /// Error indicating that a path has not been opened or has already been abandoned
     #[error("closed path")]
     ClosedPath,
-    /// Error indicating that this operation requires multipath to be negotiated whereas it hasn't been
+    /// Error indicating that this operation requires multipath to be negotiated whereas it hasn't
+    /// been
     #[error("multipath not negotiated")]
     MultipathNotNegotiated,
 }
@@ -1163,7 +1218,7 @@ impl PathRetransmits {
     }
 }
 
-impl std::ops::BitOrAssign for PathRetransmits {
+impl core::ops::BitOrAssign for PathRetransmits {
     fn bitor_assign(&mut self, rhs: Self) {
         let Self { observed_address } = rhs;
         self.observed_address |= observed_address;
@@ -1183,5 +1238,92 @@ mod tests {
 
         // outside range saturates
         assert_eq!(PathId::MAX.saturating_add(1u8), PathId::MAX)
+    }
+
+    fn blackholed_path(now: Instant) -> PathData {
+        let remote = "192.0.2.1:4433".parse().unwrap();
+        PathData::new(
+            FourTuple::from_remote(remote),
+            false,
+            None,
+            0,
+            now,
+            &TransportConfig::default(),
+        )
+    }
+
+    fn send_challenges(path: &mut PathData, start: Instant, count: u64) {
+        for token in 0..count {
+            let sent = start + Duration::from_millis(token);
+            path.record_path_challenge_sent(sent, token, path.network_path);
+        }
+    }
+
+    #[test]
+    fn unconfirmed_challenges_are_bounded() {
+        let now = Instant::now();
+        let mut path = blackholed_path(now);
+        let total = MAX_UNCONFIRMED_CHALLENGES as u64 * 4;
+        send_challenges(&mut path, now, total);
+        assert_eq!(
+            path.unconfirmed_challenges.len(),
+            MAX_UNCONFIRMED_CHALLENGES
+        );
+    }
+
+    #[test]
+    fn response_to_retained_challenge_validates() {
+        let now = Instant::now();
+        let mut path = blackholed_path(now);
+        let total = MAX_UNCONFIRMED_CHALLENGES as u64 * 4;
+        send_challenges(&mut path, now, total);
+        let later = now + Duration::from_secs(1);
+        let newest = total - 1;
+        let oldest_retained = total - MAX_UNCONFIRMED_CHALLENGES as u64;
+        assert!(matches!(
+            path.on_path_response_received(later, oldest_retained),
+            OnPathResponseReceived::OnPath
+        ));
+        assert!(path.validated);
+        assert!(path.unconfirmed_challenges.is_empty());
+        // Validation cleared the history, the other retained tokens are unknown now.
+        assert!(matches!(
+            path.on_path_response_received(later, newest),
+            OnPathResponseReceived::Unknown
+        ));
+    }
+
+    #[test]
+    fn response_to_evicted_challenge_is_unknown() {
+        let now = Instant::now();
+        let mut path = blackholed_path(now);
+        let total = MAX_UNCONFIRMED_CHALLENGES as u64 * 4;
+        send_challenges(&mut path, now, total);
+        let evicted = total - MAX_UNCONFIRMED_CHALLENGES as u64 - 1;
+        assert!(matches!(
+            path.on_path_response_received(now, evicted),
+            OnPathResponseReceived::Unknown
+        ));
+        assert!(!path.validated);
+        assert_eq!(
+            path.unconfirmed_challenges.len(),
+            MAX_UNCONFIRMED_CHALLENGES
+        );
+    }
+
+    /// A path that never validates re-sends a challenge each `MAX_PTO_INTERVAL` (2 s), so one
+    /// day of it is 43,200 challenges.
+    #[test]
+    fn unconfirmed_challenges_stay_bounded_for_a_day() {
+        let now = Instant::now();
+        let mut path = blackholed_path(now);
+        for token in 0..43_200 {
+            let sent = now + Duration::from_secs(2 * token);
+            path.record_path_challenge_sent(sent, token, path.network_path);
+        }
+        assert_eq!(
+            path.unconfirmed_challenges.len(),
+            MAX_UNCONFIRMED_CHALLENGES
+        );
     }
 }

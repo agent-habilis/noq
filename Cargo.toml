@@ -1,10 +1,11 @@
 [workspace]
-members = ["noq", "noq-proto", "noq-udp", "bench", "perf", "fuzz", "docs/book"]
+members = ["noq", "noq-proto", "noq-udp", "bench", "perf", "fuzz"]
 default-members = ["noq", "noq-proto", "noq-udp", "bench", "perf"]
 resolver = "2"
 
 [workspace.package]
-rust-version = "1.88"
+version = "1.7.0"
+rust-version = "1.89"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/n0-computer/noq"
@@ -12,14 +13,14 @@ keywords = ["quic"]
 categories = ["network-programming", "asynchronous"]
 
 [workspace.dependencies]
-aes-gcm = { version = "0.10.3", default-features = false, features = ["aes"] }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 anyhow = "1.0.22"
 arbitrary = { version = "1.0.1", features = ["derive"] }
 assert_matches = "1.1"
 async-io = "2"
 aws-lc-rs = { version = "1.9", default-features = false }
 bytes = "1"
-cfg_aliases = "0.2.1"
+cfg_aliases = "0.2.2"
 clap = { version = "4.5", features = ["derive"] }
 crc = "3"
 criterion = { version = "0.7", default-features = false, features = ["async_tokio"] }
@@ -34,6 +35,7 @@ hex-literal = "0.4"
 identity-hash = "0.1.0"
 log = "0.4"
 lru-slab = "0.1.2"
+ml-kem = { version = "0.3.4", default-features = false, features = ["getrandom", "zeroize"] }
 pin-project-lite = "0.2"
 proptest = { version = "1.9.0", default-features = false, features = ["std"] }
 qlog = { package = "n0-qlog", version = "0.2.0" }
@@ -41,8 +43,7 @@ rand = "0.10"
 rcgen = "0.14"
 ring = "0.17"
 rustc-hash = "2"
-rustls = { version = "0.23.33", default-features = false, features = ["std"] }
-rustls-pemfile = "2"
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 rustls-pki-types = "1.7"
 rustls-platform-verifier = "0.7"
 serde = { version = "1.0", features = ["derive"] }
@@ -50,29 +51,32 @@ serde_json = "1"
 slab = "0.4.9"
 smol = "2"
 socket2 = ">=0.5, <0.7"
-sorted-index-buffer = { version = "0.2.0" }
 test-strategy = "0.4.3"
 thiserror = "2.0.3"
 tinyvec = { version = "1.10", features = ["alloc"] }
 tokio = { version = "1.47", features = ["sync"] }
 tracing = { version = "0.1.10", default-features = false, features = ["std"] }
-tracing-futures = { version = "0.2.0", default-features = false, features = ["std-future"] }
 tracing-subscriber = { version = "0.3.1", default-features = false, features = ["env-filter", "fmt", "ansi", "time", "local-time"] }
 url = "2"
 wasm-bindgen-test = { version = "0.3.45" }
 web-time = "1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_IO", "Win32_Networking_WinSock", "Win32_System_LibraryLoader"] }
+zeroize = { version = "1", default-features = false }
 
 # Fix minimal dependencies for indirect deps
 async-executor = "1.13.0"
 async-fs = "2.1"
 async-global-executor = "2.4.1"
-aws-lc-fips-sys = "0.13.10"
-aws-lc-sys = "0.39.0"
+aws-lc-fips-sys = "0.14.2"
+aws-lc-sys = "0.45.0"
 gcc = "0.3.55"
 http = "1.1.0"
 lazy_static = "1.5.0"
 sharded-slab = "0.1.7"
+
+# A consumer does not see this table, so it gets noq-udp from crates.io.
+[patch.crates-io]
+noq-udp = { path = "noq-udp" }
 
 [profile.bench]
 debug = true
@@ -95,3 +99,21 @@ unreachable_pub = "warn"
 manual_let_else = "warn"
 or_fun_call = "warn"
 use_self = "warn"
+
+[workspace.metadata.cargo-semver-checks.lints]
+enum_struct_variant_field_marked_deprecated = { required-update = "minor" }
+enum_tuple_variant_field_marked_deprecated = { required-update = "minor" }
+enum_variant_marked_deprecated = { required-update = "minor" }
+function_marked_deprecated = { required-update = "minor" }
+global_value_marked_deprecated = { required-update = "minor" }
+macro_marked_deprecated = { required-update = "minor" }
+proc_macro_marked_deprecated = { required-update = "minor" }
+struct_field_marked_deprecated = { required-update = "minor" }
+trait_associated_const_marked_deprecated = { required-update = "minor" }
+trait_associated_type_marked_deprecated = { required-update = "minor" }
+trait_marked_deprecated = { required-update = "minor" }
+trait_method_marked_deprecated = { required-update = "minor" }
+type_associated_const_marked_deprecated = { required-update = "minor" }
+type_marked_deprecated = { required-update = "minor" }
+type_method_marked_deprecated = { required-update = "minor" }
+union_field_marked_deprecated = { required-update = "minor" }
