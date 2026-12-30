@@ -196,9 +196,15 @@ impl Connecting {
             .local_ip()
     }
 
-    /// The peer's UDP addresses
+    /// The peer's UDP address
     ///
-    /// Will panic if called after `poll` has returned `Ready`.
+    /// A packet of the handshake can move it, see
+    /// [`TransportConfig::server_handshake_migration()`]. After `poll` has returned an error it no
+    /// longer moves: it is the address that the handshake used last.
+    ///
+    /// Will panic if called after `poll` has returned a [`Connection`].
+    ///
+    /// [`TransportConfig::server_handshake_migration()`]: crate::TransportConfig::server_handshake_migration
     pub fn remote_address(&self) -> SocketAddr {
         let conn_ref: &ConnectionRef = self.conn.as_ref().expect("used after yielding Ready");
         conn_ref
@@ -214,17 +220,18 @@ impl Future for Connecting {
     type Output = Result<Connection, ConnectionError>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut self.connected).poll(cx).map(|_| {
-            let conn = self.conn.take().unwrap();
+            let conn = self.conn.as_ref().expect("used after yielding Ready");
             let inner = conn.lock_without_waking("connecting");
-            if inner.connected {
-                drop(inner);
-                Ok(Connection(conn))
-            } else {
-                Err(inner
+            if !inner.connected {
+                // The connection stays here, so that `remote_address` can still name the peer.
+                return Err(inner
                     .error
                     .clone()
-                    .expect("connected signaled without connection success or error"))
+                    .expect("connected signaled without connection success or error"));
             }
+            drop(inner);
+            let conn = self.conn.take().expect("it was there above");
+            Ok(Connection(conn))
         })
     }
 }

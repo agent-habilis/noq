@@ -10,7 +10,7 @@ use tokio_stream::StreamExt;
 use std::{
     convert::TryInto,
     future::Future,
-    io,
+    io::{self, IoSliceMut},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     pin::{Pin, pin},
     str,
@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use crate::runtime::{AsyncTimer, AsyncUdpSocket, TokioRuntime};
+use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime as _, TokioRuntime, UdpSender};
 use crate::{Duration, Instant};
 use bytes::Bytes;
 use proto::{
@@ -37,6 +37,7 @@ use tokio::runtime::{Builder, Runtime};
 use tracing::{error_span, info, info_span};
 use tracing_futures::Instrument as _;
 use tracing_subscriber::EnvFilter;
+use udp::{RecvMeta, Transmit};
 
 use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
 
@@ -1867,4 +1868,133 @@ impl crate::runtime::Runtime for PanicPropagatingRuntime {
     fn now(&self) -> Instant {
         TokioRuntime.now()
     }
+}
+
+/// A socket that sends each datagram for `from` to `to`. The answers keep the address of `to`.
+#[derive(Debug)]
+struct RedirectSocket {
+    inner: Box<dyn AsyncUdpSocket>,
+    from: SocketAddr,
+    to: SocketAddr,
+}
+
+#[derive(Debug)]
+struct RedirectSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    from: SocketAddr,
+    to: SocketAddr,
+}
+
+impl AsyncUdpSocket for RedirectSocket {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(RedirectSender {
+            inner: self.inner.create_sender(),
+            from: self.from,
+            to: self.to,
+        })
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+impl UdpSender for RedirectSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut transmit = transmit.clone();
+        if transmit.destination == self.from {
+            transmit.destination = self.to;
+        }
+        self.inner.as_mut().poll_send(&transmit, cx)
+    }
+}
+
+/// Dials `dialed` from a socket that sends to `answers_from`, with a certificate that the server does
+/// not have. Returns the error, and the address of the peer at the error and after the drain.
+async fn failed_handshake(
+    dialed: SocketAddr,
+    answers_from: SocketAddr,
+) -> TestResult<(ConnectionError, SocketAddr, SocketAddr)> {
+    let runtime = TokioRuntime;
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+    let client = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        Box::new(RedirectSocket {
+            inner: runtime.wrap_udp_socket(socket)?,
+            from: dialed,
+            to: answers_from,
+        }),
+        Arc::new(runtime),
+    )?;
+    let other_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+    let mut roots = RootCertStore::empty();
+    roots.add(other_cert.cert.into())?;
+    let mut transport_config = TransportConfig::default();
+    transport_config
+        .server_handshake_migration(true)
+        .max_idle_timeout(Some(Duration::from_millis(500).try_into()?))
+        .initial_rtt(Duration::from_millis(10));
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots))?;
+    client_config.transport_config(Arc::new(transport_config));
+
+    let mut connecting = client.connect_with(client_config, dialed, "localhost")?;
+    let err = (&mut connecting)
+        .await
+        .expect_err("the certificate is not trusted");
+    let at_the_error = connecting.remote_address();
+    client.wait_idle().await;
+    Ok((err, at_the_error, connecting.remote_address()))
+}
+
+#[tokio::test]
+async fn failed_handshake_names_the_address_that_answered() -> TestResult {
+    let _guard = subscribe();
+    let server = endpoint();
+    let server_addr = server.local_addr()?;
+    let accept = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            incoming.await.ok();
+        }
+    });
+    let dialed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+
+    let (err, at_the_error, after_the_drain) = failed_handshake(dialed, server_addr).await?;
+
+    assert!(
+        matches!(err, ConnectionError::TransportError(_)),
+        "the client refuses the certificate: {err:?}"
+    );
+    assert_eq!(at_the_error, server_addr);
+    assert_eq!(after_the_drain, server_addr);
+    accept.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_handshake_with_no_answer_names_the_dialed_address() -> TestResult {
+    let _guard = subscribe();
+    let silent = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))?;
+    let dialed = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1);
+
+    let (err, at_the_error, after_the_drain) =
+        failed_handshake(dialed, silent.local_addr()?).await?;
+
+    assert_eq!(err, ConnectionError::TimedOut);
+    assert_eq!(at_the_error, dialed);
+    assert_eq!(after_the_drain, dialed);
+    Ok(())
 }
