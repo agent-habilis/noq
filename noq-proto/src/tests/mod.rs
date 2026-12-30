@@ -61,6 +61,7 @@ mod multipath;
 mod proptests;
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 mod random_interaction;
+mod source_cid;
 mod token;
 mod unseen_path;
 
@@ -5915,13 +5916,26 @@ fn forged_initial(
     frames: &[u8],
     size: usize,
 ) -> Vec<u8> {
+    let src_cid = ConnectionId::new(&[2; 8]);
+    forged_initial_from(src_cid, server_config, number, reserved_bits, frames, size)
+}
+
+/// Like [`forged_initial`], with a source Connection ID.
+fn forged_initial_from(
+    src_cid: ConnectionId,
+    server_config: &ServerConfig,
+    number: u8,
+    reserved_bits: u8,
+    frames: &[u8],
+    size: usize,
+) -> Vec<u8> {
     let version = DEFAULT_SUPPORTED_VERSIONS[0];
     let dst_cid = ConnectionId::new(&[1; 8]);
     let keys = server_config.crypto.initial_keys(version, dst_cid).unwrap();
     let mut packet = Vec::new();
     let partial = Header::Initial(InitialHeader {
         dst_cid,
-        src_cid: ConnectionId::new(&[2; 8]),
+        src_cid,
         token: Bytes::new(),
         number: PacketNumber::U8(number),
         version,
