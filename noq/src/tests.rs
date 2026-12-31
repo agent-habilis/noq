@@ -387,10 +387,7 @@ fn breakable_client(factory: &EndpointFactory, peer: SocketAddr) -> (Endpoint, A
         Arc::new(TokioRuntime),
     )
     .unwrap();
-    let mut roots = RootCertStore::empty();
-    roots.add(factory.cert.cert.der().clone()).unwrap();
-    client
-        .set_default_client_config(ClientConfig::with_root_certificates(Arc::new(roots)).unwrap());
+    trust(&client, factory);
     (client, broken)
 }
 
@@ -539,6 +536,103 @@ async fn send_error_in_the_handshake_fails_the_connect() {
     );
     soon("wait_idle()", client.wait_idle()).await;
     server.abort();
+}
+
+/// A [`Runtime`](crate::runtime::Runtime) that keeps a handle to each task it spawns
+///
+/// The first task of an endpoint is its driver, and each later one drives a connection.
+#[derive(Debug, Default)]
+struct HandleRuntime {
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl crate::runtime::Runtime for HandleRuntime {
+    fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        TokioRuntime.new_timer(t)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        self.tasks.lock().unwrap().push(tokio::spawn(future));
+    }
+
+    fn wrap_udp_socket(&self, sock: UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(sock)
+    }
+
+    fn now(&self) -> Instant {
+        TokioRuntime.now()
+    }
+}
+
+impl HandleRuntime {
+    fn take(&self, index: usize) -> tokio::task::JoinHandle<()> {
+        self.tasks.lock().unwrap().remove(index)
+    }
+
+    /// Cancels a task and waits until its future is dropped
+    async fn cancel(&self, index: usize) {
+        let task = self.take(index);
+        task.abort();
+        let result = soon("the cancelled task", task).await;
+        assert!(result.unwrap_err().is_cancelled());
+    }
+}
+
+/// A client on `runtime` that trusts the certificate of `factory`
+fn client_on(factory: &EndpointFactory, runtime: Arc<dyn crate::runtime::Runtime>) -> Endpoint {
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let client = Endpoint::new(EndpointConfig::default(), None, socket, runtime).unwrap();
+    trust(&client, factory);
+    client
+}
+
+fn trust(client: &Endpoint, factory: &EndpointFactory) {
+    let mut roots = RootCertStore::empty();
+    roots.add(factory.cert.cert.der().clone()).unwrap();
+    client
+        .set_default_client_config(ClientConfig::with_root_certificates(Arc::new(roots)).unwrap());
+}
+
+#[tokio::test]
+async fn lost_endpoint_driver_keeps_the_close_reason() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let runtime = Arc::new(HandleRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    connection.close(0u32.into(), b"done");
+    runtime.cancel(0).await;
+    soon("the connection driver", runtime.take(0))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        connection.close_reason(),
+        Some(ConnectionError::LocallyClosed)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn close_of_a_lost_connection_keeps_the_reason() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let address = server.local_addr().unwrap();
+    let client = client_on(&factory, Arc::new(TokioRuntime));
+    let accept = async { server.accept().await.unwrap().await.unwrap() };
+    let connect = client.connect(address, "localhost").unwrap();
+    let (accepted, connection) = tokio::join!(accept, connect);
+    let connection = connection.unwrap();
+
+    accepted.close(7u32.into(), b"bye");
+    let reason = soon("closed()", connection.closed()).await;
+    assert!(matches!(reason, ConnectionError::ApplicationClosed(_)));
+    connection.close(0u32.into(), b"done");
+
+    assert_eq!(connection.close_reason(), Some(reason));
 }
 
 /// Construct an endpoint suitable for connecting to itself

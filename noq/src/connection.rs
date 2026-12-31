@@ -278,11 +278,9 @@ impl Future for ConnectionDriver {
                 conn.forward_endpoint_events();
                 conn.forward_app_events(&self.0.shared);
                 // A connection that was closed already keeps the reason it had.
-                if conn.error.is_none() {
-                    let code = TransportErrorCode::INTERNAL_ERROR;
-                    let reason = TransportError::new(code, e.to_string());
-                    conn.terminate(reason.into(), &self.0.shared);
-                }
+                let code = TransportErrorCode::INTERNAL_ERROR;
+                let reason = TransportError::new(code, e.to_string());
+                conn.terminate(reason.into(), &self.0.shared);
                 return Poll::Ready(Err(e));
             }
         };
@@ -1952,7 +1950,13 @@ impl State {
     }
 
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
+    ///
+    /// The first reason stays. Later calls do nothing: the first one woke every future, and no
+    /// future waits on a connection that has a reason.
     fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
+        if self.error.is_some() {
+            return;
+        }
         self.error = Some(reason.clone());
         if let Some(x) = self.on_handshake_data.take() {
             let _ = x.send(());
