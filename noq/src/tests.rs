@@ -904,7 +904,7 @@ async fn panic_in_the_driver_stays_one_panic() {
     let _guard = subscribe();
     let factory = EndpointFactory::new();
     let (address, server) = serve(&factory);
-    for handles in [2] {
+    for handles in [1, 2] {
         let runtime = Arc::new(HandleRuntime::default());
         let broken = Arc::new(AtomicBool::new(false));
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();

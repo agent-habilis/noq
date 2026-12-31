@@ -1479,6 +1479,12 @@ impl Drop for ConnectionRef {
             return;
         }
 
+        // The drop of a handle must not panic once a panic has poisoned the lock: during an
+        // unwind, that second panic aborts the process.
+        if self.state.is_poisoned() {
+            return;
+        }
+
         let conn = &mut *self.lock_without_waking("drop");
 
         if !conn.inner.is_closed() {
