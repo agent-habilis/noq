@@ -1568,6 +1568,9 @@ impl WakeGuard<'_> {
 
 impl Drop for WakeGuard<'_> {
     fn drop(&mut self) {
+        // A `Close` that the driver's own poll handles asks for a wake too, so that poll is
+        // followed by 1 extra one. It cannot loop: the event is consumed, and the extra poll asks
+        // for none.
         if std::mem::take(&mut self.guard.wake_requested) || self.wake {
             self.after_unlock.0 = self.guard.driver.take();
         }

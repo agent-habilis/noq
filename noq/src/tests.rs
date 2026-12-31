@@ -831,8 +831,9 @@ async fn driver_dropped_by_its_own_wake_does_not_deadlock() {
     let runtime = Arc::new(DropOnWakeRuntime::default());
     let client = client_on(&factory, runtime.clone());
     let connection = client.connect(address, "localhost").unwrap().await.unwrap();
-    // The driver has nothing left to do, and waits for a wake.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // `close()` must find the waker of the driver. It does: `connect` resolved from a poll of the
+    // driver, which stores its waker before it returns, and this test runs on 1 thread. Nothing
+    // else wakes the driver first, as that thread is blocked below until `close()` returns.
     let driver = runtime.tasks.lock().unwrap()[1].clone();
     driver.armed.store(true, Ordering::SeqCst);
 
