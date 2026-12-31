@@ -38,6 +38,11 @@ mod tracking {
             }
         }
 
+        /// Whether a thread panicked while it held the lock, so that [`Self::lock`] panics
+        pub(crate) fn is_poisoned(&self) -> bool {
+            self.inner.is_poisoned()
+        }
+
         /// Acquires the lock for a certain purpose
         ///
         /// The purpose will be recorded in the list of last lock owners
@@ -128,6 +133,11 @@ mod non_tracking {
             Self {
                 inner: std::sync::Mutex::new(value),
             }
+        }
+
+        /// Whether a thread panicked while it held the lock, so that [`Self::lock`] panics
+        pub(crate) fn is_poisoned(&self) -> bool {
+            self.inner.is_poisoned()
         }
 
         /// Acquires the lock for a certain purpose

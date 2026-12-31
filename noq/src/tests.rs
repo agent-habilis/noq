@@ -21,7 +21,7 @@ use std::{
     task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-use crate::runtime::{AsyncTimer, AsyncUdpSocket, TokioRuntime};
+use crate::runtime::{AsyncTimer, AsyncUdpSocket, Runtime as _, TokioRuntime, UdpSender};
 use crate::{Duration, Instant};
 use bytes::Bytes;
 use proto::{
@@ -38,7 +38,10 @@ use tracing::instrument::Instrument as _;
 use tracing::{error_span, info, info_span};
 use tracing_subscriber::EnvFilter;
 
-use super::{ClientConfig, Endpoint, EndpointConfig, RecvStream, SendStream, TransportConfig};
+use super::{
+    ClientConfig, Endpoint, EndpointConfig, ReadError, RecvStream, SendStream, TransportConfig,
+    WriteError,
+};
 
 /// Detect if running under Wine (test helper).
 ///
@@ -300,6 +303,637 @@ async fn ip_blocking() {
         }
     );
     server_task.abort();
+}
+
+/// A socket whose sends to `peer` fail once `broken` is set
+#[derive(Debug)]
+struct BreakableSocket {
+    inner: Box<dyn AsyncUdpSocket>,
+    peer: SocketAddr,
+    broken: Arc<AtomicBool>,
+}
+
+impl AsyncUdpSocket for BreakableSocket {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(BreakableSender {
+            inner: self.inner.create_sender(),
+            peer: self.peer,
+            broken: self.broken.clone(),
+        })
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+#[derive(Debug)]
+struct BreakableSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    peer: SocketAddr,
+    broken: Arc<AtomicBool>,
+}
+
+impl UdpSender for BreakableSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        if transmit.destination == self.peer && self.broken.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        }
+        self.inner.as_mut().poll_send(transmit, cx)
+    }
+}
+
+/// A server that keeps each connection open
+fn serve(factory: &EndpointFactory) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let server = factory.endpoint("server");
+    let address = server.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut connections = Vec::new();
+        while let Some(incoming) = server.accept().await {
+            // The handshake of a client that cannot send does not finish.
+            if let Ok(connection) = incoming.await {
+                connections.push(connection);
+            }
+        }
+    });
+    (address, task)
+}
+
+/// A client whose sends to `peer` can be made to fail
+fn breakable_client(factory: &EndpointFactory, peer: SocketAddr) -> (Endpoint, Arc<AtomicBool>) {
+    let broken = Arc::new(AtomicBool::new(false));
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let client = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        Box::new(BreakableSocket {
+            inner: TokioRuntime.wrap_udp_socket(socket).unwrap(),
+            peer,
+            broken: broken.clone(),
+        }),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    trust(&client, factory);
+    (client, broken)
+}
+
+/// Fails the test if `future` is still pending long before any idle timeout
+async fn soon<F: Future>(what: &str, future: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(2), future)
+        .await
+        .unwrap_or_else(|_| panic!("{what} is still pending"))
+}
+
+#[tokio::test]
+async fn send_error_ends_the_connection_for_all_handles() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    // With a second handle, dropping the handle of the driver closes nothing.
+    let reader = connection.clone();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    let read = tokio::spawn(async move { recv.read(&mut [0; 1]).await });
+    let accept = tokio::spawn(async move { reader.accept_uni().await.map(|_| ()) });
+    tokio::task::yield_now().await;
+
+    broken.store(true, Ordering::SeqCst);
+    connection
+        .send_datagram(Bytes::from_static(b"lost"))
+        .unwrap();
+
+    let reason = soon("closed()", connection.closed()).await;
+    assert!(
+        matches!(&reason, ConnectionError::TransportError(e)
+            if e.code == proto::TransportErrorCode::INTERNAL_ERROR),
+        "{reason:?}"
+    );
+    assert_eq!(connection.close_reason(), Some(reason.clone()));
+    assert_eq!(
+        soon("the read", read).await.unwrap(),
+        Err(ReadError::ConnectionLost(reason.clone()))
+    );
+    assert_eq!(
+        soon("accept_uni()", accept).await.unwrap(),
+        Err(reason.clone())
+    );
+    assert_eq!(
+        soon("the write", send.write(b"x")).await,
+        Err(WriteError::ConnectionLost(reason))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_error_frees_the_connection_in_the_endpoint() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    broken.store(true, Ordering::SeqCst);
+    connection
+        .send_datagram(Bytes::from_static(b"lost"))
+        .unwrap();
+
+    // The handle stays alive: the endpoint must not wait for it.
+    soon("wait_all_draining()", client.wait_all_draining()).await;
+    soon("wait_idle()", client.wait_idle()).await;
+    assert_eq!(client.open_connections(), 0);
+    drop(connection);
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_error_leaves_the_endpoint_to_other_connections() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (other_address, other_server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+    let other = client
+        .connect(other_address, "localhost")
+        .unwrap()
+        .await
+        .unwrap();
+
+    broken.store(true, Ordering::SeqCst);
+    connection
+        .send_datagram(Bytes::from_static(b"lost"))
+        .unwrap();
+    soon("closed()", connection.closed()).await;
+    soon("the slot of the lost connection", async {
+        while client.open_connections() != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    let new = client.connect(other_address, "localhost").unwrap();
+    // A whole handshake can be slow on a loaded runner.
+    tokio::time::timeout(Duration::from_secs(30), new)
+        .await
+        .expect("the new connection is still pending")
+        .unwrap();
+    assert_eq!(other.close_reason(), None);
+    server.abort();
+    other_server.abort();
+}
+
+#[tokio::test]
+async fn send_error_after_close_keeps_the_reason_and_frees_the_connection() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    broken.store(true, Ordering::SeqCst);
+    connection.close(0u32.into(), b"done");
+
+    soon("wait_all_draining()", client.wait_all_draining()).await;
+    soon("wait_idle()", client.wait_idle()).await;
+    assert_eq!(client.open_connections(), 0);
+    assert_eq!(
+        connection.close_reason(),
+        Some(ConnectionError::LocallyClosed)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn send_error_in_the_handshake_fails_the_connect() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let (client, broken) = breakable_client(&factory, address);
+    broken.store(true, Ordering::SeqCst);
+
+    let connecting = client.connect(address, "localhost").unwrap();
+    let result = soon("the connect", connecting).await;
+    assert!(
+        matches!(&result, Err(ConnectionError::TransportError(e))
+            if e.code == proto::TransportErrorCode::INTERNAL_ERROR),
+        "{result:?}"
+    );
+    soon("wait_idle()", client.wait_idle()).await;
+    server.abort();
+}
+
+/// A [`Runtime`](crate::runtime::Runtime) that keeps a handle to each task it spawns
+///
+/// The first task of an endpoint is its driver, and each later one drives a connection.
+#[derive(Debug, Default)]
+struct HandleRuntime {
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl crate::runtime::Runtime for HandleRuntime {
+    fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        TokioRuntime.new_timer(t)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        self.tasks.lock().unwrap().push(tokio::spawn(future));
+    }
+
+    fn wrap_udp_socket(&self, sock: UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(sock)
+    }
+
+    fn now(&self) -> Instant {
+        TokioRuntime.now()
+    }
+}
+
+impl HandleRuntime {
+    fn take(&self, index: usize) -> tokio::task::JoinHandle<()> {
+        self.tasks.lock().unwrap().remove(index)
+    }
+
+    /// Cancels a task and waits until its future is dropped
+    async fn cancel(&self, index: usize) {
+        let task = self.take(index);
+        task.abort();
+        let result = soon("the cancelled task", task).await;
+        assert!(result.unwrap_err().is_cancelled());
+    }
+}
+
+/// A client on `runtime` that trusts the certificate of `factory`
+fn client_on(factory: &EndpointFactory, runtime: Arc<dyn crate::runtime::Runtime>) -> Endpoint {
+    let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let client = Endpoint::new(EndpointConfig::default(), None, socket, runtime).unwrap();
+    trust(&client, factory);
+    client
+}
+
+fn trust(client: &Endpoint, factory: &EndpointFactory) {
+    let mut roots = RootCertStore::empty();
+    roots.add(factory.cert.cert.der().clone()).unwrap();
+    client
+        .set_default_client_config(ClientConfig::with_root_certificates(Arc::new(roots)).unwrap());
+}
+
+fn assert_internal_error(reason: &ConnectionError) {
+    assert!(
+        matches!(reason, ConnectionError::TransportError(e)
+            if e.code == proto::TransportErrorCode::INTERNAL_ERROR),
+        "{reason:?}"
+    );
+}
+
+#[tokio::test]
+async fn lost_endpoint_driver_keeps_the_close_reason() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let runtime = Arc::new(HandleRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    connection.close(0u32.into(), b"done");
+    runtime.cancel(0).await;
+    soon("the connection driver", runtime.take(0))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        connection.close_reason(),
+        Some(ConnectionError::LocallyClosed)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn close_of_a_lost_connection_keeps_the_reason() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let address = server.local_addr().unwrap();
+    let client = client_on(&factory, Arc::new(TokioRuntime));
+    let accept = async { server.accept().await.unwrap().await.unwrap() };
+    let connect = client.connect(address, "localhost").unwrap();
+    let (accepted, connection) = tokio::join!(accept, connect);
+    let connection = connection.unwrap();
+
+    accepted.close(7u32.into(), b"bye");
+    let reason = soon("closed()", connection.closed()).await;
+    assert!(matches!(reason, ConnectionError::ApplicationClosed(_)));
+    connection.close(0u32.into(), b"done");
+
+    assert_eq!(connection.close_reason(), Some(reason));
+}
+
+#[tokio::test]
+async fn cancelled_driver_ends_the_connection_for_all_handles() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let runtime = Arc::new(HandleRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+    let other = connection.clone();
+    let on_closed = connection.on_closed();
+    let accept = tokio::spawn(async move { other.accept_uni().await.map(|_| ()) });
+    tokio::task::yield_now().await;
+
+    runtime.cancel(1).await;
+
+    let reason = soon("closed()", connection.closed()).await;
+    assert_internal_error(&reason);
+    assert_eq!(soon("on_closed()", on_closed).await.reason, reason);
+    assert_eq!(soon("accept_uni()", accept).await.unwrap(), Err(reason));
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_driver_ends_the_streams_without_a_connection_handle() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let runtime = Arc::new(HandleRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    drop(connection);
+    let read = tokio::spawn(async move { recv.read(&mut [0; 1]).await.map(|_| ()) });
+    tokio::task::yield_now().await;
+
+    runtime.cancel(1).await;
+
+    let error = soon("the read", read).await.unwrap().unwrap_err();
+    let ReadError::ConnectionLost(reason) = error else {
+        panic!("{error:?}");
+    };
+    assert_internal_error(&reason);
+    assert_eq!(
+        soon("the write", send.write(b"x")).await,
+        Err(WriteError::ConnectionLost(reason))
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_driver_with_one_handle_is_a_local_close() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let runtime = Arc::new(HandleRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+
+    runtime.cancel(1).await;
+
+    assert_eq!(
+        soon("closed()", connection.closed()).await,
+        ConnectionError::LocallyClosed
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn cancelled_driver_frees_the_connection_in_the_endpoint() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    for handles in [1, 2] {
+        let runtime = Arc::new(HandleRuntime::default());
+        let client = client_on(&factory, runtime.clone());
+        let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+        let other = (handles == 2).then(|| connection.clone());
+
+        runtime.cancel(1).await;
+
+        soon("wait_all_draining()", client.wait_all_draining()).await;
+        soon("wait_idle()", client.wait_idle()).await;
+        assert_eq!(client.open_connections(), 0);
+        drop((connection, other));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn normal_end_keeps_the_reasons() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let server = factory.endpoint("server");
+    let address = server.local_addr().unwrap();
+    let runtime = Arc::new(HandleRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let accept = async { server.accept().await.unwrap().await.unwrap() };
+    let connect = client.connect(address, "localhost").unwrap();
+    let (accepted, connection) = tokio::join!(accept, connect);
+    let connection = connection.unwrap();
+    let other = connection.clone();
+
+    connection.close(7u32.into(), b"done");
+    let peer_reason = soon("closed() of the peer", accepted.closed()).await;
+    soon("the connection driver", runtime.take(1))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(&peer_reason, ConnectionError::ApplicationClosed(c)
+            if c.error_code == 7u32.into()),
+        "{peer_reason:?}"
+    );
+    assert_eq!(other.close_reason(), Some(ConnectionError::LocallyClosed));
+    soon("wait_idle()", client.wait_idle()).await;
+    assert_eq!(client.open_connections(), 0);
+}
+
+/// A task whose waker can be made to drop it, as an executor that shuts down does
+struct DropOnWake {
+    future: std::sync::Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    armed: AtomicBool,
+    task: std::sync::Mutex<Option<Waker>>,
+}
+
+impl std::task::Wake for DropOnWake {
+    fn wake(self: Arc<Self>) {
+        if self.armed.load(Ordering::SeqCst) {
+            let future = self.future.lock().unwrap().take();
+            drop(future);
+        }
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.wake();
+        }
+    }
+}
+
+#[derive(Default)]
+struct DropOnWakeRuntime {
+    tasks: std::sync::Mutex<Vec<Arc<DropOnWake>>>,
+}
+
+impl std::fmt::Debug for DropOnWakeRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DropOnWakeRuntime")
+    }
+}
+
+impl crate::runtime::Runtime for DropOnWakeRuntime {
+    fn new_timer(&self, t: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        TokioRuntime.new_timer(t)
+    }
+
+    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let task = Arc::new(DropOnWake {
+            future: std::sync::Mutex::new(Some(future)),
+            armed: AtomicBool::new(false),
+            task: std::sync::Mutex::new(None),
+        });
+        self.tasks.lock().unwrap().push(task.clone());
+        tokio::spawn(std::future::poll_fn(move |cx| {
+            *task.task.lock().unwrap() = Some(cx.waker().clone());
+            let waker = Waker::from(task.clone());
+            let mut slot = task.future.lock().unwrap();
+            let Some(future) = slot.as_mut() else {
+                return Poll::Ready(());
+            };
+            future.as_mut().poll(&mut Context::from_waker(&waker))
+        }));
+    }
+
+    fn wrap_udp_socket(&self, sock: UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(sock)
+    }
+
+    fn now(&self) -> Instant {
+        TokioRuntime.now()
+    }
+}
+
+#[tokio::test]
+async fn driver_dropped_by_its_own_wake_does_not_deadlock() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    let runtime = Arc::new(DropOnWakeRuntime::default());
+    let client = client_on(&factory, runtime.clone());
+    let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+    // `close()` must find the waker of the driver. It does: `connect` resolved from a poll of the
+    // driver, which stores its waker before it returns, and this test runs on 1 thread. Nothing
+    // else wakes the driver first, as that thread is blocked below until `close()` returns.
+    let driver = runtime.tasks.lock().unwrap()[1].clone();
+    driver.armed.store(true, Ordering::SeqCst);
+
+    // A thread of its own: a deadlock must fail the test, not hang it.
+    let (done, closed) = std::sync::mpsc::channel();
+    let other = connection.clone();
+    std::thread::spawn(move || {
+        other.close(0u32.into(), b"done");
+        done.send(()).unwrap();
+    });
+    closed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("close() is deadlocked");
+
+    assert!(driver.future.lock().unwrap().is_none());
+    soon("wait_idle()", client.wait_idle()).await;
+    server.abort();
+}
+
+/// A socket whose sends panic once `broken` is set
+#[derive(Debug)]
+struct PanickingSocket {
+    inner: Box<dyn AsyncUdpSocket>,
+    broken: Arc<AtomicBool>,
+}
+
+impl AsyncUdpSocket for PanickingSocket {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(PanickingSender {
+            inner: self.inner.create_sender(),
+            broken: self.broken.clone(),
+        })
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+}
+
+#[derive(Debug)]
+struct PanickingSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    broken: Arc<AtomicBool>,
+}
+
+impl UdpSender for PanickingSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &udp::Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        assert!(!self.broken.load(Ordering::SeqCst), "the socket panics");
+        self.inner.as_mut().poll_send(transmit, cx)
+    }
+}
+
+/// A second panic while the first one unwinds would abort the test process
+#[tokio::test]
+async fn panic_in_the_driver_stays_one_panic() {
+    let _guard = subscribe();
+    let factory = EndpointFactory::new();
+    let (address, server) = serve(&factory);
+    for handles in [1, 2] {
+        let runtime = Arc::new(HandleRuntime::default());
+        let broken = Arc::new(AtomicBool::new(false));
+        let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+        let client = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            None,
+            Box::new(PanickingSocket {
+                inner: TokioRuntime.wrap_udp_socket(socket).unwrap(),
+                broken: broken.clone(),
+            }),
+            runtime.clone(),
+        )
+        .unwrap();
+        trust(&client, &factory);
+        let connection = client.connect(address, "localhost").unwrap().await.unwrap();
+        let other = (handles == 2).then(|| connection.clone());
+
+        broken.store(true, Ordering::SeqCst);
+        connection
+            .send_datagram(Bytes::from_static(b"lost"))
+            .unwrap();
+
+        let result = soon("the connection driver", runtime.take(1)).await;
+        assert!(result.unwrap_err().is_panic());
+        // The lock is poisoned: a handle cannot even be dropped.
+        std::mem::forget((connection, other));
+    }
+    server.abort();
 }
 
 /// Construct an endpoint suitable for connecting to itself
