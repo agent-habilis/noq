@@ -272,15 +272,7 @@ impl Future for ConnectionDriver {
         let mut keep_going = match conn.drive_transmit(cx) {
             Ok(keep_going) => keep_going,
             Err(e) => {
-                // No driver stays after this, so the connection ends here: the endpoint frees it,
-                // and every handle learns that it is lost.
-                conn.drain_now();
-                conn.forward_endpoint_events();
-                conn.forward_app_events(&self.0.shared);
-                // A connection that was closed already keeps the reason it had.
-                let code = TransportErrorCode::INTERNAL_ERROR;
-                let reason = TransportError::new(code, e.to_string());
-                conn.terminate(reason.into(), &self.0.shared);
+                conn.abandon(e.to_string(), &self.0.shared);
                 return Poll::Ready(Err(e));
             }
         };
@@ -303,6 +295,29 @@ impl Future for ConnectionDriver {
             unreachable!("drained connections always have an error");
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for ConnectionDriver {
+    /// Ends a connection whose driver is dropped before it: its task was cancelled, or the runtime
+    /// went away.
+    fn drop(&mut self) {
+        // A panic with the lock held: there is no state to end, and locking would panic again.
+        if self.0.state.is_poisoned() {
+            return;
+        }
+        let conn = &mut *self.0.lock_without_waking("driver drop");
+        // Nothing is left to wake.
+        conn.driver = None;
+        if conn.inner.is_drained() {
+            return;
+        }
+        // With one handle left, dropping the reference of the driver closes the connection. That
+        // would come too late here, after the drain, so it happens now.
+        if self.0.shared.ref_count.load(Ordering::Relaxed) <= 1 && !conn.inner.is_closed() {
+            conn.implicit_close(&self.0.shared);
+        }
+        conn.abandon("connection driver was dropped".to_string(), &self.0.shared);
     }
 }
 
@@ -1499,6 +1514,7 @@ impl ConnectionInner {
         WakeGuard {
             guard: self.state.lock(purpose),
             wake: true,
+            after_unlock: WakeOnDrop(None),
         }
     }
 
@@ -1510,17 +1526,32 @@ impl ConnectionInner {
         WakeGuard {
             guard: self.state.lock(purpose),
             wake: false,
+            after_unlock: WakeOnDrop(None),
         }
     }
 }
 
-/// [`MutexGuard`] wrapper that calls [`State::wake`] on drop.
+/// [`MutexGuard`] wrapper that wakes the connection driver once unlocked, on drop, if it was asked
+/// to by its lock method or by [`State::wake`].
 #[derive(derive_more::Deref, derive_more::DerefMut)]
 pub(crate) struct WakeGuard<'a> {
     #[deref]
     #[deref_mut]
     guard: MutexGuard<'a, State>,
     wake: bool,
+    /// Declared after `guard`, so that it drops once the lock is free: a wake can drop the driver,
+    /// which locks the connection.
+    after_unlock: WakeOnDrop,
+}
+
+struct WakeOnDrop(Option<Waker>);
+
+impl Drop for WakeOnDrop {
+    fn drop(&mut self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake();
+        }
+    }
 }
 
 impl WakeGuard<'_> {
@@ -1531,8 +1562,8 @@ impl WakeGuard<'_> {
 
 impl Drop for WakeGuard<'_> {
     fn drop(&mut self) {
-        if self.wake {
-            self.guard.wake();
+        if std::mem::take(&mut self.guard.wake_requested) || self.wake {
+            self.after_unlock.0 = self.guard.driver.take();
         }
     }
 }
@@ -1584,6 +1615,8 @@ pub(crate) struct Shared {
 pub(crate) struct State {
     pub(crate) inner: proto::Connection,
     driver: Option<Waker>,
+    /// Set by [`State::wake`], and taken by the [`WakeGuard`] that holds the lock
+    wake_requested: bool,
     handle: ConnectionHandle,
     on_handshake_data: Option<oneshot::Sender<()>>,
     on_connected: Option<oneshot::Sender<bool>>,
@@ -1643,6 +1676,7 @@ impl State {
         Self {
             inner,
             driver: None,
+            wake_requested: false,
             handle,
             on_handshake_data: Some(on_handshake_data),
             on_connected: Some(on_connected),
@@ -1725,6 +1759,16 @@ impl State {
         }
 
         Ok(false)
+    }
+
+    /// Ends the connection for a driver that stops before it: the endpoint frees it, and every
+    /// handle learns that it is lost.
+    fn abandon(&mut self, reason: String, shared: &Shared) {
+        self.drain_now();
+        self.forward_endpoint_events();
+        self.forward_app_events(shared);
+        let code = TransportErrorCode::INTERNAL_ERROR;
+        self.terminate(TransportError::new(code, reason).into(), shared);
     }
 
     /// Drains the connection at once, for a driver that can no longer send.
@@ -1942,11 +1986,9 @@ impl State {
         true
     }
 
-    /// Wake up a blocked `Driver` task to process I/O
+    /// Wake up a blocked `Driver` task to process I/O, once the state is unlocked
     pub(crate) fn wake(&mut self) {
-        if let Some(x) = self.driver.take() {
-            x.wake();
-        }
+        self.wake_requested = true;
     }
 
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
